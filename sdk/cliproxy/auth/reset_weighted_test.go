@@ -60,11 +60,15 @@ func TestResetWeightedSpreadsTraffic(t *testing.T) {
 						longestRun = run
 					}
 				}
-				if counts[early.ID] <= counts[late.ID] || counts[late.ID] <= counts[unknown.ID] || counts[unknown.ID] < 150 {
-					t.Fatalf("traffic did not balance with a reset bias: %v", counts)
-				}
-				if longestRun > 4 {
-					t.Fatalf("routing sent %d consecutive requests to one account", longestRun)
+				// Burn rates: a full week left over 1 day (7x baseline), over 6 days
+				// (7/6x) and unknown (1x). Traffic follows those shares, and no
+				// account is starved.
+				want := map[string]float64{early.ID: 700, late.ID: 116, unknown.ID: 100}
+				for id, weight := range want {
+					share := float64(counts[id]) / 1200
+					if expected := weight / 916; share < expected-0.02 || share > expected+0.02 || counts[id] == 0 {
+						t.Fatalf("%s share %.3f, want %.3f: %v", id, share, expected, counts)
+					}
 				}
 				t.Logf("1200 selections: %v; longest consecutive run %d", counts, longestRun)
 			})
@@ -181,7 +185,8 @@ func TestResetWeightedMixedProviders(t *testing.T) {
 		}
 		counts[got.ID]++
 	}
-	if counts[a.ID] < 650 || counts[a.ID] > 750 || counts[b.ID] < 250 {
+	// Codex renews in 1 day (700), Claude in 6 days (116).
+	if counts[a.ID] < 830 || counts[a.ID] > 885 || counts[b.ID] < 100 {
 		t.Fatalf("mixed traffic: %v", counts)
 	}
 }
@@ -198,7 +203,7 @@ func TestResetWeightedKeepsSessionBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	a = resetTestAuth("sticky-a", "codex", now, now.Add(7*24*time.Hour))
-	b = resetTestAuth("sticky-b", "codex", now, now.Add(time.Hour))
+	b = resetTestAuth("sticky-b", "codex", now, now.Add(24*time.Hour))
 	for i := 0; i < 10; i++ {
 		got, err := selector.Pick(context.Background(), "codex", "sticky-model", opts, []*Auth{a, b})
 		if err != nil || got.ID != first.ID {
@@ -302,5 +307,84 @@ func TestResetWeightedPinnedAccounting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func burnTestAuth(id string, now time.Time, reset time.Time, usedPercent string) *Auth {
+	a := resetTestAuth(id, "codex", now, reset)
+	a.Quota.Signals["X-Codex-Secondary-Used-Percent"] = usedPercent
+	return a
+}
+
+// Accounts that need the same burn rate to empty at their reset get the same
+// weight: half a window over two days equals a full window over four.
+func TestResetWeightedBurnsAtEqualRate(t *testing.T) {
+	now := time.Now()
+	half := burnTestAuth("half", now, now.Add(2*24*time.Hour), "50")
+	full := burnTestAuth("full", now, now.Add(4*24*time.Hour), "0")
+	spent := burnTestAuth("spent", now, now.Add(4*24*time.Hour), "75")
+	weights := resetWeightVector([]*Auth{half, full, spent}, now)
+	if weights["half"] != weights["full"] {
+		t.Fatalf("equal burn rates weighted differently: %v", weights)
+	}
+	if got, want := weights["spent"]*4, weights["full"]; got < want-4 || got > want+4 {
+		t.Fatalf("a quarter left should weigh a quarter: %v", weights)
+	}
+	exhausted := burnTestAuth("exhausted", now, now.Add(time.Hour), "100")
+	if w := resetWeightVector([]*Auth{exhausted}, now)["exhausted"]; w != 1 {
+		t.Fatalf("exhausted weight = %d, want the positive floor", w)
+	}
+}
+
+// A reset credit expiring before the weekly reset pulls the deadline in: the
+// window must be spent before the credit refills it, so that account takes
+// most of the traffic. Only the soonest credit counts, and a credit expiring
+// after the weekly reset changes nothing.
+func TestResetWeightedSoonExpiringCreditDominates(t *testing.T) {
+	now := time.Now()
+	credit := burnTestAuth("credit-soon", now, now.Add(5*24*time.Hour), "0")
+	plain := burnTestAuth("credit-none", now, now.Add(5*24*time.Hour), "0")
+	late := burnTestAuth("credit-late", now, now.Add(5*24*time.Hour), "0")
+	SetResetCreditExpiry(credit.ID, now.Add(2*time.Hour))
+	SetResetCreditExpiry(late.ID, now.Add(20*24*time.Hour))
+	t.Cleanup(func() {
+		SetResetCreditExpiry(credit.ID, time.Time{})
+		SetResetCreditExpiry(late.ID, time.Time{})
+	})
+	weights := resetWeightVector([]*Auth{credit, plain, late}, now)
+	if weights["credit-late"] != weights["credit-none"] {
+		t.Fatalf("credit after the weekly reset changed the weight: %v", weights)
+	}
+	if want := int64(100 * 168 / 2); weights["credit-soon"] != want {
+		t.Fatalf("credit-soon weight = %d, want %d (full week over 2h)", weights["credit-soon"], want)
+	}
+	registerSchedulerModels(t, "codex", "credit-model", credit.ID, plain.ID)
+	scheduler := newSchedulerForTest(&WeightedRoundRobinSelector{ResetWeighted: true}, credit, plain)
+	counts := map[string]int{}
+	for i := 0; i < 1000; i++ {
+		got, err := scheduler.pickSingle(context.Background(), "codex", "credit-model", cliproxyexecutor.Options{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[got.ID]++
+	}
+	if counts[credit.ID] < 970 || counts[plain.ID] == 0 {
+		t.Fatalf("expiring credit did not dominate: %v", counts)
+	}
+}
+
+func TestResetWeightedHorizonFloor(t *testing.T) {
+	now := time.Now()
+	a := burnTestAuth("floor", now, now.Add(30*time.Second), "0")
+	if got, want := resetWeightVector([]*Auth{a}, now)["floor"], int64(100*7*24*60/5); got != want {
+		t.Fatalf("weight = %d, want %d (5 minute floor)", got, want)
+	}
+	if ResetCreditExpiry("never-set", now) != (time.Time{}) {
+		t.Fatal("unknown credential has a credit")
+	}
+	SetResetCreditExpiry("expired", now.Add(-time.Second))
+	t.Cleanup(func() { SetResetCreditExpiry("expired", time.Time{}) })
+	if !ResetCreditExpiry("expired", now).IsZero() {
+		t.Fatal("expired credit still reported")
 	}
 }
