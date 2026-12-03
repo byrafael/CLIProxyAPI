@@ -730,6 +730,32 @@ type RoutingConfig struct {
 	// upstream leaves cooldown early instead of waiting for the stored end time.
 	// Accepts duration strings like "10m". Empty or non-positive disables the recheck.
 	QuotaRecheckInterval string `yaml:"quota-recheck-interval,omitempty" json:"quota-recheck-interval,omitempty"`
+
+	// ResetCreditAutoRedeemLead sets how long before a Codex rate-limit reset credit
+	// expires the proxy redeems it, so an expiring credit is never lost. Only the
+	// credit inside its own lead window is redeemed; later credits are left alone.
+	// Accepts duration strings like "30s". Empty uses 30s; zero or negative disables.
+	ResetCreditAutoRedeemLead string `yaml:"reset-credit-auto-redeem-lead,omitempty" json:"reset-credit-auto-redeem-lead,omitempty"`
+}
+
+// DefaultResetCreditAutoRedeemLead is the auto-redeem lead when none is configured.
+const DefaultResetCreditAutoRedeemLead = 30 * time.Second
+
+// EffectiveResetCreditAutoRedeemLead returns the configured lead, the default when
+// unset or invalid, or zero when auto-redeem is disabled.
+func (c RoutingConfig) EffectiveResetCreditAutoRedeemLead() time.Duration {
+	raw := strings.TrimSpace(c.ResetCreditAutoRedeemLead)
+	if raw == "" {
+		return DefaultResetCreditAutoRedeemLead
+	}
+	lead, err := time.ParseDuration(raw)
+	if err != nil {
+		return DefaultResetCreditAutoRedeemLead
+	}
+	if lead <= 0 {
+		return 0
+	}
+	return lead
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
