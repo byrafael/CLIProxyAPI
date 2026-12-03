@@ -14,6 +14,10 @@ func resetTestAuth(id, provider string, now, reset time.Time) *Auth {
 		"X-Codex-Secondary-Window-Minutes":     "10080",
 		"X-Codex-Secondary-Reset-At":           strconv.FormatInt(reset.Unix(), 10),
 		"Anthropic-Ratelimit-Unified-7d-Reset": strconv.FormatInt(reset.Unix(), 10),
+		// Full windows, so reset-weighted routing sees known remaining quota.
+		"X-Codex-Secondary-Used-Percent":             "0",
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0",
+		"weekly_quota_remaining_percent":             "100%",
 	}}}
 }
 

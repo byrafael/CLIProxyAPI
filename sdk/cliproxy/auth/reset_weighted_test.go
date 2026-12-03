@@ -388,3 +388,30 @@ func TestResetWeightedHorizonFloor(t *testing.T) {
 		t.Fatal("expired credit still reported")
 	}
 }
+
+func TestResetWeightedUsageSignals(t *testing.T) {
+	now := time.Now()
+	unknown := resetTestAuth("usage-unknown", "codex", now, now.Add(time.Hour))
+	delete(unknown.Quota.Signals, "X-Codex-Secondary-Used-Percent")
+	if w := resetWeightVector([]*Auth{unknown}, now)[unknown.ID]; w != resetWeightBaseline {
+		t.Fatalf("unknown usage weight = %d, want baseline", w)
+	}
+
+	devin := resetTestAuth("usage-devin", "devin", now, now.Add(7*24*time.Hour))
+	devin.Quota.Signals["weekly_quota_reset_at"] = now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	devin.Quota.Signals["weekly_quota_remaining_percent"] = "45%"
+	if w := resetWeightVector([]*Auth{devin}, now)[devin.ID]; w < 44 || w > 45 {
+		t.Fatalf("devin 45%% over a week = %d, want ~45", w)
+	}
+
+	// Two weekly windows: the remaining fraction must come from the window
+	// whose reset is used, not from the first window listed.
+	both := resetTestAuth("usage-both", "codex", now, now.Add(4*24*time.Hour))
+	both.Quota.Signals["X-Codex-Secondary-Used-Percent"] = "50"
+	both.Quota.Signals["X-Codex-Primary-Window-Minutes"] = "10080"
+	both.Quota.Signals["X-Codex-Primary-Reset-At"] = strconv.FormatInt(now.Add(6*24*time.Hour).Unix(), 10)
+	both.Quota.Signals["X-Codex-Primary-Used-Percent"] = "0"
+	if w, want := resetWeightVector([]*Auth{both}, now)[both.ID], int64(87); w < want-1 || w > want+1 {
+		t.Fatalf("mixed windows weight = %d, want %d (secondary: 50%% over 4 days)", w, want)
+	}
+}

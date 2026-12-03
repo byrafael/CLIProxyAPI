@@ -1,10 +1,6 @@
 package auth
 
-import (
-	"strconv"
-	"strings"
-	"time"
-)
+import "time"
 
 const (
 	// resetWeightBaseline is the factor for a full weekly window that resets in
@@ -38,13 +34,16 @@ func resetWeightVector(auths []*Auth, now time.Time) map[string]int64 {
 }
 
 // resetWeightFactor returns the burn-rate factor in hundredths of the baseline.
+// The remaining fraction and the reset come from the same weekly window. When
+// the remaining quota is unknown the factor stays at the baseline, so missing
+// usage never earns extra traffic.
 func resetWeightFactor(auth *Auth, now time.Time) int64 {
-	deadline := weeklyQuotaReset(auth, now)
-	if credit := ResetCreditExpiry(auth.ID, now); !credit.IsZero() && (deadline.IsZero() || credit.Before(deadline)) {
-		deadline = credit
-	}
-	if deadline.IsZero() {
+	deadline, remaining, known := weeklyQuotaWindow(auth, now)
+	if !known {
 		return resetWeightBaseline
+	}
+	if credit := ResetCreditExpiry(auth.ID, now); !credit.IsZero() && credit.Before(deadline) {
+		deadline = credit
 	}
 	horizon := deadline.Sub(now)
 	if horizon > resetWeightWeek {
@@ -53,10 +52,6 @@ func resetWeightFactor(auth *Auth, now time.Time) int64 {
 	if horizon < resetWeightHorizonFloor {
 		horizon = resetWeightHorizonFloor
 	}
-	remaining := 1.0
-	if fraction, ok := weeklyQuotaRemaining(auth, now); ok {
-		remaining = fraction
-	}
 	factor := int64(float64(resetWeightBaseline) * remaining * float64(resetWeightWeek) / float64(horizon))
 	if factor < 1 {
 		// Keep a positive weight: exhausted credentials leave the pool through
@@ -64,43 +59,6 @@ func resetWeightFactor(auth *Auth, now time.Time) int64 {
 		factor = 1
 	}
 	return factor
-}
-
-// weeklyQuotaRemaining reports the unused fraction of the shared weekly limit,
-// from the same fresh observation that weeklyQuotaReset reads.
-func weeklyQuotaRemaining(auth *Auth, now time.Time) (float64, bool) {
-	if auth == nil {
-		return 0, false
-	}
-	q := auth.Quota
-	if q.ObservedAt.IsZero() || q.ObservedAt.After(now) || now.Sub(q.ObservedAt) > 24*time.Hour {
-		return 0, false
-	}
-	parse := func(raw string) (float64, bool) {
-		value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-		return value, err == nil
-	}
-	switch auth.Provider {
-	case "codex":
-		for _, window := range []string{"Primary", "Secondary"} {
-			prefix := "X-Codex-" + window + "-"
-			if q.Signals[prefix+"Window-Minutes"] != "10080" {
-				continue
-			}
-			if used, ok := parse(q.Signals[prefix+"Used-Percent"]); ok {
-				return clampFraction(1 - used/100), true
-			}
-		}
-	case "claude":
-		if used, ok := parse(q.Signals["Anthropic-Ratelimit-Unified-7d-Utilization"]); ok {
-			return clampFraction(1 - used), true
-		}
-	case "devin":
-		if remaining, ok := parse(q.Signals["weekly_quota_remaining_percent"]); ok {
-			return clampFraction(remaining / 100), true
-		}
-	}
-	return 0, false
 }
 
 func clampFraction(value float64) float64 {

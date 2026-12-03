@@ -2,13 +2,14 @@ package cliproxy
 
 import (
 	"context"
-	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -17,10 +18,12 @@ import (
 // soonest available credit, as upstream does, and replays a known request ID
 // as already_redeemed.
 type fakeCreditUpstream struct {
-	mu         sync.Mutex
-	credits    []fakeCredit
-	requestIDs []string
-	spent      []string
+	mu          sync.Mutex
+	credits     []fakeCredit
+	requestIDs  []string
+	spent       []string
+	omitCredits bool
+	failList    bool
 }
 
 type fakeCredit struct {
@@ -37,34 +40,44 @@ func (u *fakeCreditUpstream) handler(t *testing.T) http.Handler {
 		}
 		u.mu.Lock()
 		defer u.mu.Unlock()
-		var items []map[string]any
+		if u.omitCredits {
+			_, _ = w.Write([]byte(`{"available_count":1}`))
+			return
+		}
+		if u.failList {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		body := []byte(`{"credits":[]}`)
+		add := func(id, resetType, status string, expiresAt time.Time, supported bool) {
+			item := []byte(`{}`)
+			item, _ = ojson.SetBytes(item, "id", id)
+			item, _ = ojson.SetBytes(item, "reset_type", resetType)
+			item, _ = ojson.SetBytes(item, "status", status)
+			item, _ = ojson.SetBytes(item, "expires_at", expiresAt.UTC().Format(time.RFC3339Nano))
+			item, _ = ojson.SetBytes(item, "is_supported_by_plan", supported)
+			body, _ = ojson.SetRawBytes(body, "credits.-1", item)
+		}
 		for _, c := range u.credits {
-			items = append(items, map[string]any{
-				"id": c.id, "reset_type": "codex_rate_limits", "status": c.status,
-				"expires_at": c.expiresAt.UTC().Format(time.RFC3339Nano), "is_supported_by_plan": true,
-			})
+			add(c.id, "codex_rate_limits", c.status, c.expiresAt, true)
 		}
 		// An unsupported credit and another reset type must be ignored.
-		items = append(items,
-			map[string]any{"id": "other", "reset_type": "something_else", "status": "available", "expires_at": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)},
-			map[string]any{"id": "unsupported", "reset_type": "codex_rate_limits", "status": "available", "is_supported_by_plan": false, "expires_at": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)},
-		)
-		_ = json.NewEncoder(w).Encode(map[string]any{"available_count": len(u.credits), "credits": items})
+		add("other", "something_else", "available", time.Now().Add(time.Minute), true)
+		add("unsupported", "codex_rate_limits", "available", time.Now().Add(time.Minute), false)
+		_, _ = w.Write(body)
 	})
 	mux.HandleFunc("/consume", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			RequestID string `json:"redeem_request_id"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := io.ReadAll(r.Body)
+		requestID := ojson.GetBytes(raw, "redeem_request_id").String()
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		for _, seen := range u.requestIDs {
-			if seen == body.RequestID {
-				_ = json.NewEncoder(w).Encode(map[string]string{"code": "already_redeemed"})
+			if seen == requestID {
+				_, _ = w.Write([]byte(`{"code":"already_redeemed"}`))
 				return
 			}
 		}
-		u.requestIDs = append(u.requestIDs, body.RequestID)
+		u.requestIDs = append(u.requestIDs, requestID)
 		soonest := -1
 		for i, c := range u.credits {
 			if c.status == "available" && (soonest < 0 || c.expiresAt.Before(u.credits[soonest].expiresAt)) {
@@ -75,7 +88,7 @@ func (u *fakeCreditUpstream) handler(t *testing.T) http.Handler {
 			u.credits[soonest].status = "redeemed"
 			u.spent = append(u.spent, u.credits[soonest].id)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"code": "reset"})
+		_, _ = w.Write([]byte(`{"code":"reset"}`))
 	})
 	return mux
 }
@@ -200,5 +213,57 @@ func TestEffectiveResetCreditAutoRedeemLead(t *testing.T) {
 		if got := (config.RoutingConfig{ResetCreditAutoRedeemLead: raw}).EffectiveResetCreditAutoRedeemLead(); got != want {
 			t.Errorf("%q: got %s, want %s", raw, got, want)
 		}
+	}
+}
+
+// Upstream can keep listing a spent credit as available. The locally redeemed
+// credit must not block the next one or keep steering routing.
+func TestResetCreditLaggingListDoesNotBlockLaterCredits(t *testing.T) {
+	start := time.Now()
+	clock := &testClock{t: start.Add(100 * time.Second)}
+	upstream := &fakeCreditUpstream{credits: []fakeCredit{
+		{id: "soon", expiresAt: start.Add(2 * time.Minute), status: "available"},
+		{id: "next", expiresAt: start.Add(time.Hour), status: "available"},
+	}}
+	r, _ := newTestRedeemer(t, upstream, clock, "30s")
+	r.step(context.Background())
+	upstream.mu.Lock()
+	upstream.credits[0].status = "available" // lag: spent credit listed again
+	upstream.mu.Unlock()
+	if got := coreauth.ResetCreditExpiry("codex-a", clock.t); got.Sub(start.Add(time.Hour)).Abs() > time.Millisecond {
+		t.Fatalf("routing deadline = %s, want the next credit", got)
+	}
+	clock.t = start.Add(time.Hour - 20*time.Second)
+	r.step(context.Background())
+	// "next" is due; the fake spends the soonest available, which the lag
+	// still reports as "soon", but the redeemer must have attempted a consume.
+	upstream.mu.Lock()
+	attempts := len(upstream.requestIDs)
+	upstream.mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("consume attempts = %d, want 2 (later credit not blocked)", attempts)
+	}
+}
+
+func TestResetCreditIncompleteResponseKeepsKnownCredits(t *testing.T) {
+	start := time.Now()
+	clock := &testClock{t: start}
+	upstream := &fakeCreditUpstream{credits: []fakeCredit{{id: "c", expiresAt: start.Add(time.Hour), status: "available"}}}
+	r, _ := newTestRedeemer(t, upstream, clock, "30s")
+	r.step(context.Background())
+	upstream.omitCredits = true
+	clock.t = start.Add(11 * time.Minute)
+	r.step(context.Background())
+	if got := coreauth.ResetCreditExpiry("codex-a", clock.t); got.IsZero() {
+		t.Fatal("a response without a credits list erased the known credit")
+	}
+}
+
+func TestResetCreditFailedReadRetriesSoon(t *testing.T) {
+	clock := &testClock{t: time.Now()}
+	upstream := &fakeCreditUpstream{failList: true}
+	r, _ := newTestRedeemer(t, upstream, clock, "30s")
+	if wait := r.step(context.Background()); wait != codexResetCreditsFailedRetry {
+		t.Fatalf("wait after failed read = %s, want %s", wait, codexResetCreditsFailedRetry)
 	}
 }

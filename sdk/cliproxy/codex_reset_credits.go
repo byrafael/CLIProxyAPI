@@ -3,7 +3,6 @@ package cliproxy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -25,8 +25,10 @@ const (
 	// codexResetCreditsUserAgent matches the Codex client the management panel presents.
 	codexResetCreditsUserAgent       = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
 	codexResetCreditsDefaultInterval = 10 * time.Minute
+	codexResetCreditsFailedRetry     = 30 * time.Second
 	codexResetCreditsRetryDelay      = 5 * time.Second
 	codexResetCreditsMinWait         = time.Second
+	codexResetCreditsConcurrency     = 8
 )
 
 // codexResetCreditRedeemNamespace derives a stable redeem_request_id per credit,
@@ -41,9 +43,13 @@ type codexResetCredit struct {
 
 // codexResetCreditRedeemer reads each Codex credential's rate-limit reset
 // credits, publishes the soonest expiry to reset-weighted routing, and redeems
-// a credit when it enters its own lead window before expiry. Upstream consumes
-// a credit per account without naming one, so a redemption only happens while
-// the soonest credit is about to expire; later credits are never touched early.
+// a credit when it enters its own lead window before expiry.
+//
+// Upstream consumes a credit per account without naming one. The redeemer
+// therefore consumes only while the soonest credit is inside its lead window,
+// and re-reads the list immediately before consuming. A redemption made from
+// the management panel between that re-read and the consume can still let
+// upstream spend the next credit; the API offers no way to close that window.
 type codexResetCreditRedeemer struct {
 	manager    quotaRecheckManager
 	cfg        func() *config.Config
@@ -52,7 +58,7 @@ type codexResetCreditRedeemer struct {
 	now        func() time.Time
 
 	mu          sync.Mutex
-	credits     map[string][]codexResetCredit // authID -> credits sorted by expiry
+	credits     map[string][]codexResetCredit // authID -> upstream credits sorted by expiry
 	nextRefresh time.Time
 	nextAttempt map[string]time.Time // credit key -> earliest retry
 	redeemed    map[string]struct{}  // credit keys redeemed by this process
@@ -99,28 +105,40 @@ func (r *codexResetCreditRedeemer) run(ctx context.Context) {
 	}
 }
 
-// step refreshes credits when due, redeems every credit inside its lead window,
-// and returns how long to wait before the next step.
+// step redeems every credit inside its lead window, refreshes credits when
+// due, and returns how long to wait before the next step. Redemption runs
+// before the sweep so a slow sweep cannot delay a credit past its expiry; each
+// redemption re-reads its own account first.
 func (r *codexResetCreditRedeemer) step(ctx context.Context) time.Duration {
-	now := r.now()
+	lead := r.lead()
+	r.redeemDue(ctx, lead)
 	r.mu.Lock()
-	refreshDue := !now.Before(r.nextRefresh)
+	refreshDue := !r.now().Before(r.nextRefresh)
 	r.mu.Unlock()
 	if refreshDue {
-		r.refreshAll(ctx)
-		r.mu.Lock()
-		r.nextRefresh = r.now().Add(r.refreshInterval())
-		r.mu.Unlock()
-	}
-	lead := r.lead()
-	if lead > 0 {
-		for _, auth := range r.codexAuths() {
-			if credit, due := r.dueCredit(auth.ID, r.now(), lead); due {
-				r.redeem(ctx, auth, credit, lead)
-			}
+		failed := r.refreshAll(ctx)
+		next := r.refreshInterval()
+		if failed > 0 && next > codexResetCreditsFailedRetry {
+			next = codexResetCreditsFailedRetry
 		}
+		r.mu.Lock()
+		r.nextRefresh = r.now().Add(next)
+		r.mu.Unlock()
+		// A credit discovered by this sweep may already be inside its window.
+		r.redeemDue(ctx, lead)
 	}
 	return r.nextWait(r.now(), lead)
+}
+
+func (r *codexResetCreditRedeemer) redeemDue(ctx context.Context, lead time.Duration) {
+	if lead <= 0 {
+		return
+	}
+	for _, auth := range r.codexAuths() {
+		if credit, due := r.dueCredit(auth.ID, r.now(), lead); due {
+			r.redeem(ctx, auth, credit, lead)
+		}
+	}
 }
 
 func (r *codexResetCreditRedeemer) codexAuths() []*coreauth.Auth {
@@ -134,13 +152,44 @@ func (r *codexResetCreditRedeemer) codexAuths() []*coreauth.Auth {
 	return auths
 }
 
-func (r *codexResetCreditRedeemer) refreshAll(ctx context.Context) {
-	seen := make(map[string]struct{})
+// activeAuth reports whether the credential is still managed and enabled.
+func (r *codexResetCreditRedeemer) activeAuth(authID string) bool {
 	for _, auth := range r.codexAuths() {
-		seen[auth.ID] = struct{}{}
-		if err := r.refresh(ctx, auth); err != nil {
-			log.Debugf("codex reset credits: %s: %v", auth.ID, err)
+		if auth.ID == authID {
+			return true
 		}
+	}
+	return false
+}
+
+// refreshAll re-reads every Codex credential concurrently and returns the
+// number of credentials whose read failed.
+func (r *codexResetCreditRedeemer) refreshAll(ctx context.Context) int {
+	auths := r.codexAuths()
+	var (
+		wg     sync.WaitGroup
+		failMu sync.Mutex
+		failed int
+	)
+	limit := make(chan struct{}, codexResetCreditsConcurrency)
+	for _, auth := range auths {
+		wg.Add(1)
+		limit <- struct{}{}
+		go func(auth *coreauth.Auth) {
+			defer wg.Done()
+			defer func() { <-limit }()
+			if err := r.refresh(ctx, auth); err != nil {
+				failMu.Lock()
+				failed++
+				failMu.Unlock()
+				log.WithFields(log.Fields{"account": authLabel(auth), "error": err.Error()}).Warn("codex reset credits: read failed; retrying soon")
+			}
+		}(auth)
+	}
+	wg.Wait()
+	seen := make(map[string]struct{}, len(auths))
+	for _, auth := range auths {
+		seen[auth.ID] = struct{}{}
 	}
 	r.mu.Lock()
 	for id := range r.credits {
@@ -150,33 +199,62 @@ func (r *codexResetCreditRedeemer) refreshAll(ctx context.Context) {
 		}
 	}
 	r.mu.Unlock()
+	return failed
 }
 
-// refresh replaces one credential's credits with the upstream list.
+// refresh replaces one credential's credits with the upstream list and
+// republishes its routing deadline.
 func (r *codexResetCreditRedeemer) refresh(ctx context.Context, auth *coreauth.Auth) error {
 	credits, err := r.fetch(ctx, auth)
 	if err != nil {
 		return err
 	}
-	now := r.now()
 	r.mu.Lock()
-	previous := len(r.credits[auth.ID])
+	previous := r.pendingLocked(auth.ID, r.now())
 	r.credits[auth.ID] = credits
+	pending := r.pendingLocked(auth.ID, r.now())
 	r.mu.Unlock()
-	soonest := time.Time{}
-	if len(credits) > 0 {
-		soonest = credits[0].ExpiresAt
-	}
-	coreauth.SetResetCreditExpiry(auth.ID, soonest)
-	if len(credits) != previous {
-		if soonest.IsZero() {
-			log.Infof("codex reset credits: %s has no applicable reset credits", authLabel(auth))
-		} else {
-			log.Infof("codex reset credits: %s has %d, soonest expires %s (auto-redeem at %s)",
-				authLabel(auth), len(credits), soonest.Format(time.RFC3339), r.redeemAtText(soonest, now))
+	soonest := r.publish(auth.ID)
+	if len(pending) != len(previous) {
+		fields := log.Fields{"account": authLabel(auth), "credits": len(pending)}
+		if !soonest.IsZero() {
+			fields["soonest_expiry"] = soonest.Format(time.RFC3339)
+			fields["auto_redeem_at"] = r.redeemAtText(soonest, r.now())
 		}
+		log.WithFields(fields).Info("codex reset credits: updated")
 	}
 	return nil
+}
+
+// pendingLocked returns the unexpired credits this process has not redeemed.
+// Upstream can keep listing a credit as available for a while after it is
+// spent; skipping it lets later credits become due and keeps routing from
+// treating it as an expiring opportunity.
+func (r *codexResetCreditRedeemer) pendingLocked(authID string, now time.Time) []codexResetCredit {
+	var pending []codexResetCredit
+	for _, credit := range r.credits[authID] {
+		if !credit.ExpiresAt.After(now) {
+			continue
+		}
+		if _, done := r.redeemed[creditKey(authID, credit.ID)]; done {
+			continue
+		}
+		pending = append(pending, credit)
+	}
+	return pending
+}
+
+// publish sets the routing deadline to the soonest pending credit.
+func (r *codexResetCreditRedeemer) publish(authID string) time.Time {
+	r.mu.Lock()
+	pending := r.pendingLocked(authID, r.now())
+	r.mu.Unlock()
+	soonest := time.Time{}
+	if len(pending) > 0 {
+		soonest = pending[0].ExpiresAt
+	}
+	coreauth.SetResetCreditExpiry(authID, soonest)
+	return soonest
 }
 
 func (r *codexResetCreditRedeemer) redeemAtText(expiry, now time.Time) string {
@@ -191,63 +269,64 @@ func (r *codexResetCreditRedeemer) redeemAtText(expiry, now time.Time) string {
 	return at.Format(time.RFC3339)
 }
 
-// dueCredit returns the soonest credit when it is inside its lead window and
-// neither redeemed nor waiting for a retry.
+// dueCredit returns the soonest pending credit when it is inside its lead
+// window and not waiting for a retry. Only the soonest can be due: upstream
+// picks which credit a consume spends, so consuming while a later credit is
+// soonest would spend it early.
 func (r *codexResetCreditRedeemer) dueCredit(authID string, now time.Time, lead time.Duration) (codexResetCredit, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, credit := range r.credits[authID] {
-		if !credit.ExpiresAt.After(now) {
-			continue
-		}
-		// Only the soonest unexpired credit can be due: upstream picks which
-		// credit a consume spends, so redeeming while a later one is soonest
-		// would spend it early.
-		key := creditKey(authID, credit.ID)
-		if _, done := r.redeemed[key]; done {
-			return codexResetCredit{}, false
-		}
-		if now.Before(credit.ExpiresAt.Add(-lead)) || now.Before(r.nextAttempt[key]) {
-			return codexResetCredit{}, false
-		}
-		return credit, true
+	pending := r.pendingLocked(authID, now)
+	if len(pending) == 0 {
+		return codexResetCredit{}, false
 	}
-	return codexResetCredit{}, false
+	credit := pending[0]
+	if now.Before(credit.ExpiresAt.Add(-lead)) || now.Before(r.nextAttempt[creditKey(authID, credit.ID)]) {
+		return codexResetCredit{}, false
+	}
+	return credit, true
 }
 
 func (r *codexResetCreditRedeemer) redeem(ctx context.Context, auth *coreauth.Auth, credit codexResetCredit, lead time.Duration) {
 	key := creditKey(auth.ID, credit.ID)
-	fail := func(format string, args ...any) {
+	fields := log.Fields{"account": authLabel(auth), "credit_expiry": credit.ExpiresAt.Format(time.RFC3339)}
+	fail := func(stage string, err error) {
 		r.mu.Lock()
 		r.nextAttempt[key] = r.now().Add(codexResetCreditsRetryDelay)
 		r.mu.Unlock()
-		log.Warnf("codex reset credits: redeem for %s: "+format, append([]any{authLabel(auth)}, args...)...)
+		log.WithFields(fields).WithField("stage", stage).WithError(err).Warn("codex reset credits: redeem failed; retrying")
 	}
 	// Confirm against upstream that this credit is still the soonest and still
 	// unspent; the operator may have redeemed it from the panel.
 	if err := r.refresh(ctx, auth); err != nil {
-		fail("refresh before redeem: %v", err)
+		fail("refresh", err)
 		return
 	}
 	current, due := r.dueCredit(auth.ID, r.now(), lead)
 	if !due || current.ID != credit.ID {
 		return
 	}
+	if !r.activeAuth(auth.ID) {
+		return
+	}
 	code, err := r.consume(ctx, auth, credit)
 	if err != nil {
-		fail("%v", err)
+		fail("consume", err)
 		return
 	}
 	r.mu.Lock()
 	r.redeemed[key] = struct{}{}
 	delete(r.nextAttempt, key)
 	r.mu.Unlock()
-	log.Infof("codex reset credits: redeemed credit expiring %s for %s (%s)", credit.ExpiresAt.Format(time.RFC3339), authLabel(auth), code)
-	if _, _, err := r.manager.ResetQuota(coreauth.WithSkipPersist(ctx), auth.ID); err != nil {
-		log.Warnf("codex reset credits: clear quota cooldown for %s: %v", authLabel(auth), err)
+	// Move routing off the spent credit before relying on the follow-up read.
+	r.publish(auth.ID)
+	log.WithFields(fields).WithField("outcome", code).Info("codex reset credits: redeemed")
+	// Persist the cleared cooldown so a restart does not restore it.
+	if _, _, err := r.manager.ResetQuota(ctx, auth.ID); err != nil {
+		log.WithFields(fields).WithError(err).Warn("codex reset credits: clear quota cooldown failed")
 	}
 	if err := r.refresh(ctx, auth); err != nil {
-		log.Debugf("codex reset credits: refresh after redeem %s: %v", auth.ID, err)
+		log.WithFields(fields).WithError(err).Debug("codex reset credits: refresh after redeem failed")
 	}
 }
 
@@ -256,26 +335,18 @@ func (r *codexResetCreditRedeemer) nextWait(now time.Time, lead time.Duration) t
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	next := r.nextRefresh
-	consider := func(at time.Time) {
-		if at.Before(next) {
-			next = at
-		}
-	}
 	if lead > 0 {
-		for authID, credits := range r.credits {
-			for _, credit := range credits {
-				if !credit.ExpiresAt.After(now) {
-					continue
-				}
-				key := creditKey(authID, credit.ID)
-				if _, done := r.redeemed[key]; !done {
-					due := credit.ExpiresAt.Add(-lead)
-					if retry := r.nextAttempt[key]; retry.After(due) {
-						due = retry
-					}
-					consider(due)
-				}
-				break // only the soonest unexpired credit can become due
+		for authID := range r.credits {
+			pending := r.pendingLocked(authID, now)
+			if len(pending) == 0 {
+				continue
+			}
+			due := pending[0].ExpiresAt.Add(-lead)
+			if retry := r.nextAttempt[creditKey(authID, pending[0].ID)]; retry.After(due) {
+				due = retry
+			}
+			if due.Before(next) {
+				next = due
 			}
 		}
 	}
@@ -286,12 +357,16 @@ func (r *codexResetCreditRedeemer) nextWait(now time.Time, lead time.Duration) t
 	return wait
 }
 
-func (r *codexResetCreditRedeemer) newRequest(ctx context.Context, auth *coreauth.Auth, method, url string, body io.Reader) (*http.Request, error) {
+func (r *codexResetCreditRedeemer) newRequest(ctx context.Context, auth *coreauth.Auth, method, url string, body []byte) (*http.Request, error) {
 	token, _ := auth.Metadata["access_token"].(string)
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("no access token")
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -307,80 +382,81 @@ func (r *codexResetCreditRedeemer) newRequest(ctx context.Context, auth *coreaut
 	return req, nil
 }
 
-func (r *codexResetCreditRedeemer) do(ctx context.Context, auth *coreauth.Auth, req *http.Request, out any) error {
+func (r *codexResetCreditRedeemer) do(ctx context.Context, auth *coreauth.Auth, req *http.Request) ([]byte, error) {
 	client := helps.NewProxyAwareHTTPClient(ctx, r.cfg(), auth, codexUsageProbeTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s returned %d", req.URL.Path, resp.StatusCode)
+		return nil, fmt.Errorf("%s returned %d", req.URL.Path, resp.StatusCode)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, codexUsageMaxResponseLen)).Decode(out); err != nil {
-		return fmt.Errorf("decode %s: %w", req.URL.Path, err)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, codexUsageMaxResponseLen))
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if !ojson.ValidBytes(body) {
+		return nil, fmt.Errorf("%s returned invalid JSON", req.URL.Path)
+	}
+	return body, nil
 }
 
 // fetch lists the credential's available, plan-supported Codex reset credits,
-// sorted by expiry. The filter matches the management panel's.
+// sorted by expiry. The filter matches the management panel's. A response
+// without a credits list is an error, so it cannot erase known credits.
 func (r *codexResetCreditRedeemer) fetch(ctx context.Context, auth *coreauth.Auth) ([]codexResetCredit, error) {
 	req, err := r.newRequest(ctx, auth, http.MethodGet, r.listURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	var body struct {
-		Credits []struct {
-			ID                string `json:"id"`
-			ResetType         string `json:"reset_type"`
-			Status            string `json:"status"`
-			ExpiresAt         string `json:"expires_at"`
-			IsSupportedByPlan *bool  `json:"is_supported_by_plan"`
-		} `json:"credits"`
-	}
-	if err := r.do(ctx, auth, req, &body); err != nil {
+	body, err := r.do(ctx, auth, req)
+	if err != nil {
 		return nil, err
+	}
+	list := ojson.GetBytes(body, "credits")
+	if !list.IsArray() {
+		return nil, fmt.Errorf("reset credits response has no credits list")
 	}
 	now := r.now()
 	var credits []codexResetCredit
-	for _, item := range body.Credits {
-		if item.ResetType != "codex_rate_limits" || item.Status != "available" {
-			continue
+	list.ForEach(func(_, item ojson.Result) bool {
+		if item.Get("reset_type").String() != "codex_rate_limits" || item.Get("status").String() != "available" {
+			return true
 		}
-		if item.IsSupportedByPlan != nil && !*item.IsSupportedByPlan {
-			continue
+		if supported := item.Get("is_supported_by_plan"); supported.Exists() && supported.Type == ojson.False {
+			return true
 		}
-		expiresAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(item.ExpiresAt))
-		if err != nil || !expiresAt.After(now) {
-			continue
+		expiresAt, errParse := time.Parse(time.RFC3339Nano, strings.TrimSpace(item.Get("expires_at").String()))
+		if errParse != nil || !expiresAt.After(now) {
+			return true
 		}
-		credits = append(credits, codexResetCredit{ID: item.ID, ExpiresAt: expiresAt})
-	}
+		credits = append(credits, codexResetCredit{ID: item.Get("id").String(), ExpiresAt: expiresAt})
+		return true
+	})
 	sort.Slice(credits, func(i, j int) bool { return credits[i].ExpiresAt.Before(credits[j].ExpiresAt) })
 	return credits, nil
 }
 
 func (r *codexResetCreditRedeemer) consume(ctx context.Context, auth *coreauth.Auth, credit codexResetCredit) (string, error) {
 	requestID := uuid.NewSHA1(codexResetCreditRedeemNamespace, []byte(creditKey(auth.ID, credit.ID))).String()
-	payload, err := json.Marshal(map[string]string{"redeem_request_id": requestID})
+	payload, err := ojson.SetBytes([]byte(`{}`), "redeem_request_id", requestID)
 	if err != nil {
 		return "", err
 	}
-	req, err := r.newRequest(ctx, auth, http.MethodPost, r.consumeURL, bytes.NewReader(payload))
+	req, err := r.newRequest(ctx, auth, http.MethodPost, r.consumeURL, payload)
 	if err != nil {
 		return "", err
 	}
-	var body struct {
-		Code string `json:"code"`
-	}
-	if err := r.do(ctx, auth, req, &body); err != nil {
+	body, err := r.do(ctx, auth, req)
+	if err != nil {
 		return "", err
 	}
-	if body.Code != "reset" && body.Code != "already_redeemed" {
-		return "", fmt.Errorf("consume not confirmed (code %q)", body.Code)
+	code := ojson.GetBytes(body, "code").String()
+	if code != "reset" && code != "already_redeemed" {
+		return "", fmt.Errorf("consume not confirmed (code %q)", code)
 	}
-	return body.Code, nil
+	return code, nil
 }
 
 func creditKey(authID, creditID string) string {
