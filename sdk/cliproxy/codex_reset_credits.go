@@ -182,7 +182,7 @@ func (r *codexResetCreditRedeemer) refreshAll(ctx context.Context) int {
 				failMu.Lock()
 				failed++
 				failMu.Unlock()
-				log.WithFields(log.Fields{"account": authLabel(auth), "error": err.Error()}).Warn("codex reset credits: read failed; retrying soon")
+				log.WithFields(log.Fields{"account": authLabel(auth), "error": err.Error()}).Warnf("codex reset credits: read for %s failed, retrying in %s: %v", authLabel(auth), codexResetCreditsFailedRetry, err)
 			}
 		}(auth)
 	}
@@ -221,7 +221,11 @@ func (r *codexResetCreditRedeemer) refresh(ctx context.Context, auth *coreauth.A
 			fields["soonest_expiry"] = soonest.Format(time.RFC3339)
 			fields["auto_redeem_at"] = r.redeemAtText(soonest, r.now())
 		}
-		log.WithFields(fields).Info("codex reset credits: updated")
+		summary := "none"
+		if !soonest.IsZero() {
+			summary = fmt.Sprintf("soonest expires %s, auto-redeem at %s", fields["soonest_expiry"], fields["auto_redeem_at"])
+		}
+		log.WithFields(fields).Infof("codex reset credits: %s has %d (%s)", authLabel(auth), len(pending), summary)
 	}
 	return nil
 }
@@ -294,7 +298,7 @@ func (r *codexResetCreditRedeemer) redeem(ctx context.Context, auth *coreauth.Au
 		r.mu.Lock()
 		r.nextAttempt[key] = r.now().Add(codexResetCreditsRetryDelay)
 		r.mu.Unlock()
-		log.WithFields(fields).WithField("stage", stage).WithError(err).Warn("codex reset credits: redeem failed; retrying")
+		log.WithFields(fields).WithField("stage", stage).WithError(err).Warnf("codex reset credits: redeem for %s (credit expiring %s) failed at %s, retrying: %v", authLabel(auth), credit.ExpiresAt.Format(time.RFC3339), stage, err)
 	}
 	// Confirm against upstream that this credit is still the soonest and still
 	// unspent; the operator may have redeemed it from the panel.
@@ -320,13 +324,13 @@ func (r *codexResetCreditRedeemer) redeem(ctx context.Context, auth *coreauth.Au
 	r.mu.Unlock()
 	// Move routing off the spent credit before relying on the follow-up read.
 	r.publish(auth.ID)
-	log.WithFields(fields).WithField("outcome", code).Info("codex reset credits: redeemed")
+	log.WithFields(fields).WithField("outcome", code).Infof("codex reset credits: redeemed credit expiring %s for %s (%s)", credit.ExpiresAt.Format(time.RFC3339), authLabel(auth), code)
 	// Persist the cleared cooldown so a restart does not restore it.
 	if _, _, err := r.manager.ResetQuota(ctx, auth.ID); err != nil {
-		log.WithFields(fields).WithError(err).Warn("codex reset credits: clear quota cooldown failed")
+		log.WithFields(fields).WithError(err).Warnf("codex reset credits: clear quota cooldown for %s failed: %v", authLabel(auth), err)
 	}
 	if err := r.refresh(ctx, auth); err != nil {
-		log.WithFields(fields).WithError(err).Debug("codex reset credits: refresh after redeem failed")
+		log.WithFields(fields).WithError(err).Debugf("codex reset credits: refresh after redeem for %s failed: %v", authLabel(auth), err)
 	}
 }
 
