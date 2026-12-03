@@ -267,3 +267,10 @@ func TestResetCreditFailedReadRetriesSoon(t *testing.T) {
 		t.Fatalf("wait after failed read = %s, want %s", wait, codexResetCreditsFailedRetry)
 	}
 }
+
+func TestAuthLabelStripsControlCharacters(t *testing.T) {
+	got := authLabel(&coreauth.Auth{ID: "id", Label: "a@example.com\n[2026-01-01] [info ] forged"})
+	if got != "a@example.com[2026-01-01] [info ] forged" {
+		t.Fatalf("label = %q", got)
+	}
+}

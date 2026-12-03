@@ -298,7 +298,7 @@ func (r *codexResetCreditRedeemer) redeem(ctx context.Context, auth *coreauth.Au
 		r.mu.Lock()
 		r.nextAttempt[key] = r.now().Add(codexResetCreditsRetryDelay)
 		r.mu.Unlock()
-		log.WithFields(fields).WithField("stage", stage).WithError(err).Warnf("codex reset credits: redeem for %s (credit expiring %s) failed at %s, retrying: %v", authLabel(auth), credit.ExpiresAt.Format(time.RFC3339), stage, err)
+		log.WithFields(fields).WithField("stage", stage).WithError(err).Warnf("codex reset credits: redeem for %s (credit expiring %s) failed at %s, retrying in %s: %v", authLabel(auth), credit.ExpiresAt.Format(time.RFC3339), stage, codexResetCreditsRetryDelay, err)
 	}
 	// Confirm against upstream that this credit is still the soonest and still
 	// unspent; the operator may have redeemed it from the panel.
@@ -467,11 +467,19 @@ func creditKey(authID, creditID string) string {
 	return authID + "/" + creditID
 }
 
+// authLabel names the account in log messages, with control characters
+// removed so a label cannot start a forged log line.
 func authLabel(auth *coreauth.Auth) string {
-	if label := strings.TrimSpace(auth.Label); label != "" {
-		return label
+	label := strings.TrimSpace(auth.Label)
+	if label == "" {
+		label = auth.ID
 	}
-	return auth.ID
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
 }
 
 // startCodexResetCreditRedeemer launches the reset-credit loop when the service
