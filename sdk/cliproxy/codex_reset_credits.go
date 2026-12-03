@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
@@ -467,19 +468,22 @@ func creditKey(authID, creditID string) string {
 	return authID + "/" + creditID
 }
 
-// authLabel names the account in log messages, with control characters
-// removed so a label cannot start a forged log line.
+// authLabel names the account in log messages, with control characters and
+// line or paragraph separators removed so a label cannot start a forged log
+// line. It falls back to the credential ID when nothing printable is left.
 func authLabel(auth *coreauth.Auth) string {
-	label := strings.TrimSpace(auth.Label)
-	if label == "" {
-		label = auth.ID
+	clean := func(value string) string {
+		return strings.TrimSpace(strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) {
+				return -1
+			}
+			return r
+		}, value))
 	}
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
+	if label := clean(auth.Label); label != "" {
+		return label
+	}
+	return clean(auth.ID)
 }
 
 // startCodexResetCreditRedeemer launches the reset-credit loop when the service
