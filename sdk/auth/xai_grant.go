@@ -115,5 +115,5 @@ func CompleteXAIBrowserCode(ctx context.Context, svc *xaiauth.XAIAuth, code, red
 	if err != nil {
 		return nil, err
 	}
-	return buildXAILoginRecord(svc, bundle)
+	return buildXAILoginRecord(ctx, svc, bundle)
 }
