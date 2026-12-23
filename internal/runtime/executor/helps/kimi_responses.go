@@ -13,15 +13,11 @@ import (
 // ResolveKimiBaseURL resolves the upstream API base URL for Kimi API requests based on auth.
 func ResolveKimiBaseURL(auth *cliproxyauth.Auth) string {
 	if auth != nil {
-		if auth.Attributes != nil {
-			if raw := strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/"); raw != "" {
-				return raw
-			}
+		if raw := strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/"); raw != "" {
+			return raw
 		}
-		if auth.Metadata != nil {
-			if raw, ok := auth.Metadata["base_url"].(string); ok && strings.TrimSpace(raw) != "" {
-				return strings.TrimRight(strings.TrimSpace(raw), "/")
-			}
+		if raw, ok := auth.Metadata["base_url"].(string); ok && strings.TrimSpace(raw) != "" {
+			return strings.TrimRight(strings.TrimSpace(raw), "/")
 		}
 		if kimiauth.IsKimiAIAuth(auth) {
 			return kimiauth.KimiAIAPIBaseURL
