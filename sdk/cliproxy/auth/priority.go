@@ -49,7 +49,12 @@ func authEmail(auth *Auth) string {
 }
 
 func effectiveAuthPriority(auth *Auth, now time.Time) int {
-	base := CandidatePriority(authAttributes(auth))
+	base := CandidatePriority(func() map[string]string {
+		if auth == nil {
+			return nil
+		}
+		return auth.Attributes
+	}())
 	if !now.Before(codexPriorityBoostExpiry) || !isTemporaryCodexPriorityAccount(auth) {
 		return base
 	}
@@ -57,13 +62,6 @@ func effectiveAuthPriority(auth *Auth, now time.Time) int {
 		return math.MaxInt
 	}
 	return base + codexPriorityBoost
-}
-
-func authAttributes(auth *Auth) map[string]string {
-	if auth == nil {
-		return nil
-	}
-	return auth.Attributes
 }
 
 // ApplyAuthPriorityMetadata copies a valid file priority into an auth's metadata and routing attributes.
