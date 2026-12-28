@@ -324,6 +324,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		}
 	}
 	auth.ClearFileSnapshot()
+	applyRoutingPriorityRules(auth, m.routingPriorityRulesSnapshot())
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
 	if m.deferredRefreshLog != nil {
@@ -994,6 +995,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.Generation = existing.Generation + 1
 	}
 	auth.ClearFileSnapshot()
+	applyRoutingPriorityRules(auth, m.routingPriorityRulesSnapshot())
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
 	if m.deferredRefreshLog != nil && (existingBeforeSave == nil || existingBeforeSave.RegistrationEpoch != authClone.RegistrationEpoch || existingBeforeSave.CredentialVersion != authClone.CredentialVersion) {

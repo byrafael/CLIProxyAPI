@@ -944,6 +944,32 @@ type RoutingPriorityRule struct {
 	ExpiresAt     string `yaml:"expires-at,omitempty" json:"expires-at,omitempty"`
 }
 
+// Validate checks the fields that control temporary routing priority.
+func (r RoutingPriorityRule) Validate() error {
+	if strings.TrimSpace(r.Provider) == "" && strings.TrimSpace(r.Email) == "" {
+		return fmt.Errorf("routing priority rule must specify provider or email")
+	}
+	if r.PriorityBoost <= 0 {
+		return fmt.Errorf("routing priority rule priority-boost must be positive")
+	}
+	if expiry := strings.TrimSpace(r.ExpiresAt); expiry != "" {
+		if _, err := time.Parse(time.RFC3339, expiry); err != nil {
+			return fmt.Errorf("routing priority rule expires-at %q: %w", r.ExpiresAt, err)
+		}
+	}
+	return nil
+}
+
+// ValidatePriorityRules validates all configured temporary routing adjustments.
+func (c RoutingConfig) ValidatePriorityRules() error {
+	for index, rule := range c.PriorityRules {
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("routing.priority-rules[%d]: %w", index, err)
+		}
+	}
+	return nil
+}
+
 // DefaultResetCreditAutoRedeemLead is the auto-redeem lead when none is configured.
 const DefaultResetCreditAutoRedeemLead = 30 * time.Second
 

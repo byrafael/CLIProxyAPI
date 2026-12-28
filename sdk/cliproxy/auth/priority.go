@@ -23,7 +23,10 @@ func authEmail(auth *Auth) string {
 }
 
 func effectiveAuthPriority(auth *Auth, now time.Time) int {
-	return effectiveAuthPriorityWithRules(auth, now, nil)
+	if auth == nil {
+		return 0
+	}
+	return effectiveAuthPriorityWithRules(auth, now, auth.routingPriorityRules)
 }
 
 func effectiveAuthPriorityWithRules(auth *Auth, now time.Time, rules []internalconfig.RoutingPriorityRule) int {
@@ -59,13 +62,38 @@ func priorityRuleMatches(auth *Auth, rule internalconfig.RoutingPriorityRule) bo
 	if auth == nil {
 		return false
 	}
-	if provider := strings.TrimSpace(rule.Provider); provider != "" && !strings.EqualFold(provider, strings.TrimSpace(auth.Provider)) {
+	if provider := strings.TrimSpace(rule.Provider); provider != "" && !strings.EqualFold(canonicalSchedulingProvider(provider), canonicalSchedulingProvider(executorKeyFromAuth(auth))) {
 		return false
 	}
 	if email := strings.TrimSpace(rule.Email); email != "" && !strings.EqualFold(email, strings.TrimSpace(authEmail(auth))) {
 		return false
 	}
 	return strings.TrimSpace(rule.Provider) != "" || strings.TrimSpace(rule.Email) != ""
+}
+
+func cloneRoutingPriorityRules(rules []internalconfig.RoutingPriorityRule) []internalconfig.RoutingPriorityRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	return append([]internalconfig.RoutingPriorityRule(nil), rules...)
+}
+
+func applyRoutingPriorityRules(auth *Auth, rules []internalconfig.RoutingPriorityRule) {
+	if auth == nil {
+		return
+	}
+	auth.routingPriorityRules = cloneRoutingPriorityRules(rules)
+}
+
+func (m *Manager) routingPriorityRulesSnapshot() []internalconfig.RoutingPriorityRule {
+	if m == nil {
+		return nil
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	if cfg == nil {
+		return nil
+	}
+	return cloneRoutingPriorityRules(cfg.Routing.PriorityRules)
 }
 
 // ApplyAuthPriorityMetadata copies a valid file priority into an auth's metadata and routing attributes.

@@ -126,6 +126,10 @@ type Auth struct {
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`
 
+	// routingPriorityRules is an immutable runtime snapshot copied from the manager
+	// configuration. It is intentionally excluded from credential persistence.
+	routingPriorityRules []internalconfig.RoutingPriorityRule
+
 	// RejectedAccessToken tracks the access token rejected by upstream 401 until a refresh succeeds.
 	RejectedAccessToken string `json:"-"`
 	// RejectedSIWCAccessToken tracks the nested SIWC access token rejected by upstream 401 until replaced.
@@ -589,6 +593,9 @@ func (a *Auth) Clone() *Auth {
 	}
 	if a.Metadata != nil {
 		copyAuth.Metadata = CloneMetadata(a.Metadata)
+	}
+	if a.routingPriorityRules != nil {
+		copyAuth.routingPriorityRules = append([]internalconfig.RoutingPriorityRule(nil), a.routingPriorityRules...)
 	}
 	if a.ModelStates != nil {
 		copyAuth.ModelStates = make(map[string]*ModelState, len(a.ModelStates))

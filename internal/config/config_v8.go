@@ -1232,5 +1232,8 @@ func ValidateV8Config(data []byte) error {
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return errKVStore
 	}
+	if errPriority := cfg.Routing.ValidatePriorityRules(); errPriority != nil {
+		return errPriority
+	}
 	return nil
 }

@@ -191,6 +191,7 @@ func (s *authScheduler) setPriorityRules(rules []internalconfig.RoutingPriorityR
 			if meta == nil || meta.auth == nil {
 				continue
 			}
+			applyRoutingPriorityRules(meta.auth, s.priorityRules)
 			priority := effectiveAuthPriorityWithRules(meta.auth, now, s.priorityRules)
 			if meta.priority == priority {
 				continue

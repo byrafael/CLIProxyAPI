@@ -242,10 +242,15 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	if homeSessionAliasTTL(previousCfg) != homeSessionAliasTTL(cfg) {
 		m.homeSessionAliases.clear()
 	}
-	m.runtimeConfig.Store(cfg)
+	m.mu.Lock()
+	for _, auth := range m.auths {
+		applyRoutingPriorityRules(auth, cfg.Routing.PriorityRules)
+	}
+	m.mu.Unlock()
 	if m.scheduler != nil {
 		m.scheduler.setPriorityRules(cfg.Routing.PriorityRules)
 	}
+	m.runtimeConfig.Store(cfg)
 	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || RefreshPolicyForConfig(previousCfg) != RefreshPolicyForConfig(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}

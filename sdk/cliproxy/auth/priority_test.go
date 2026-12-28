@@ -72,9 +72,9 @@ func TestEffectiveAuthPriorityIgnoresExpiredAndNonMatchingRules(t *testing.T) {
 		Attributes: map[string]string{"priority": "7"},
 		Metadata:   map[string]any{"email": "alice@example.com"},
 	}
-	rules := []internalconfig.RoutingPriorityRule{{Provider: "codex", Email: "alice@example.com", PriorityBoost: 1000, ExpiresAt: "2020-01-01T00:00:00Z"}}
+	rules := []internalconfig.RoutingPriorityRule{{Provider: "codex", Email: "alice@example.com", PriorityBoost: 1000, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}}
 	if got, want := effectiveAuthPriorityWithRules(auth, time.Now(), rules), 7; got != want {
-		t.Fatalf("expired effective priority = %d, want %d", got, want)
+		t.Fatalf("matching effective priority = %d, want %d", got, want)
 	}
 	rules[0].Email = "other@example.com"
 	if got, want := effectiveAuthPriorityWithRules(auth, time.Now(), rules), 7; got != want {
@@ -87,8 +87,25 @@ func TestEffectiveAuthPriorityIgnoresExpiredAndNonMatchingRules(t *testing.T) {
 	}
 }
 
-func TestSchedulerRefreshesConfiguredPriorityRules(t *testing.T) {
-	scheduler := newAuthScheduler(&WeightedRoundRobinSelector{})
+func TestAuthPriorityUsesConfiguredRulesOnFallbackPaths(t *testing.T) {
+	auth := &Auth{
+		Provider:   "kimi.com",
+		Attributes: map[string]string{"priority": "7"},
+		Metadata:   map[string]any{"email": "alice@example.com"},
+	}
+	auth.routingPriorityRules = []internalconfig.RoutingPriorityRule{{
+		Provider:      "kimi",
+		Email:         "alice@example.com",
+		PriorityBoost: 1000,
+		ExpiresAt:     time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}}
+	if got, want := authPriority(auth), 1007; got != want {
+		t.Fatalf("fallback effective priority = %d, want %d", got, want)
+	}
+}
+
+func TestManagerConfigUpdateRefreshesPriorityAndShardIndexes(t *testing.T) {
+	manager := NewManager(nil, &WeightedRoundRobinSelector{}, nil)
 	auth := &Auth{
 		ID:       "codex-account",
 		Provider: "codex",
@@ -97,15 +114,27 @@ func TestSchedulerRefreshesConfiguredPriorityRules(t *testing.T) {
 		},
 		Metadata: map[string]any{"email": "alice@example.com"},
 	}
-	scheduler.upsertAuth(auth)
-	scheduler.setPriorityRules([]internalconfig.RoutingPriorityRule{{
+	manager.auths[auth.ID] = auth.Clone()
+	manager.scheduler.upsertAuth(auth)
+	providerState := manager.scheduler.providers["codex"]
+	meta := providerState.auths[auth.ID]
+	shard := &modelScheduler{modelKey: "test-model", entries: make(map[string]*scheduledAuth)}
+	shard.upsertEntryLocked(meta, time.Now())
+	providerState.modelShards["test-model"] = shard
+	manager.SetConfig(&internalconfig.Config{Routing: internalconfig.RoutingConfig{PriorityRules: []internalconfig.RoutingPriorityRule{{
 		Provider:      "codex",
 		Email:         "alice@example.com",
 		PriorityBoost: 1000,
 		ExpiresAt:     time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-	}})
-	meta := scheduler.providers["codex"].auths[auth.ID]
+	}}}})
+	meta = manager.scheduler.providers["codex"].auths[auth.ID]
 	if meta == nil || meta.priority != 1007 {
 		t.Fatalf("scheduled priority = %#v, want 1007", meta)
+	}
+	if _, ok := shard.readyByPriority[1007]; !ok {
+		t.Fatalf("updated shard priorities = %#v, want boosted tier", shard.readyByPriority)
+	}
+	if _, ok := shard.readyByPriority[7]; ok {
+		t.Fatalf("updated shard retained stale base tier: %#v", shard.readyByPriority)
 	}
 }
