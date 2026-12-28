@@ -338,6 +338,9 @@ func (s *WeightedRoundRobinSelector) reserve(route string, available []*Auth, au
 
 func (s *WeightedRoundRobinSelector) reserveScoped(route string, priority int, transportClass string, available []*Auth, authID string) (*Auth, *weightedReservation) {
 	weightVector := authWeightVector(available)
+	if s.ResetWeighted {
+		weightVector = resetWeightVector(available, time.Now())
+	}
 	ids := sortedWeightedIDs(weightVector)
 	weights := make([]int64, len(ids))
 	for i, id := range ids {

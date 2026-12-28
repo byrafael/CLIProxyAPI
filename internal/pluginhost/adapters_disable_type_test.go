@@ -8,20 +8,19 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
-	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestPluginThinkingSupportCarriesDisableTypeBothWays(t *testing.T) {
 	plugin := &pluginapi.ThinkingSupport{ZeroAllowed: true, Levels: []string{"low", "high"}, DisableType: "between_tools"}
-	reg := modelmetadata.FromPluginModel(pluginapi.ModelInfo{Thinking: plugin}).Thinking
+	reg := pluginThinkingSupportToRegistryThinkingSupport(plugin)
 	if reg.DisableType != "between_tools" {
 		t.Fatalf("plugin -> registry DisableType = %q, want between_tools", reg.DisableType)
 	}
-	if back := modelmetadata.ToPluginModel(&registry.ModelInfo{Thinking: reg}).Thinking; back.DisableType != "between_tools" {
+	if back := registryThinkingSupportToPluginThinkingSupport(reg); back.DisableType != "between_tools" {
 		t.Fatalf("registry -> plugin DisableType = %q, want between_tools", back.DisableType)
 	}
-	if got := modelmetadata.ToPluginModel(&registry.ModelInfo{ID: "m", Thinking: reg}); got.Thinking == nil || got.Thinking.DisableType != "between_tools" {
+	if got := registryModelInfoToPluginModelInfo(&registry.ModelInfo{ID: "m", Thinking: reg}); got.Thinking == nil || got.Thinking.DisableType != "between_tools" {
 		t.Fatalf("registry model -> plugin model DisableType = %+v, want between_tools", got.Thinking)
 	}
 }
@@ -42,7 +41,7 @@ func TestPluginThinkingSupportDisableTypeJSONCompatibility(t *testing.T) {
 }
 
 func TestPluginRegisteredSonnet55TurnsThinkingOffWithBetweenTools(t *testing.T) {
-	info := modelmetadata.FromPluginModel(pluginapi.ModelInfo{
+	info := pluginModelInfoToRegistryModelInfo(pluginapi.ModelInfo{
 		ID: "claude-sonnet-5-5", Type: "claude",
 		Thinking: &pluginapi.ThinkingSupport{ZeroAllowed: true, Levels: []string{"low", "medium", "high"}, DisableType: "between_tools"},
 	})

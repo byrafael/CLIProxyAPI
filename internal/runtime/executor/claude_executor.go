@@ -23,7 +23,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -625,19 +624,18 @@ func (e *ClaudeExecutor) SupportsNativeToolSearch(auth *cliproxyauth.Auth, upstr
 }
 
 func (e *ClaudeExecutor) supportsNativeToolSearch(toolSearch bool, auth *cliproxyauth.Auth, upstreamModel string) bool {
-	if !toolSearch {
+	if !toolSearch || helps.ClaudeModelLacksToolSearch(upstreamModel) {
 		return false
 	}
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
+	_, baseURL := claudeCreds(auth)
+	if baseURL = strings.TrimSpace(baseURL); baseURL == "" || isAnthropicUpstreamBase(baseURL) {
+		return true
 	}
-	var configured bool
-	if strings.TrimSpace(attrs["base_url"]) != "" {
-		entry := resolveClaudeKeyConfig(e.cfg, auth)
-		configured = entry != nil && entry.NativeToolSearch
+	if auth != nil && auth.Attributes != nil && strings.EqualFold(strings.TrimSpace(auth.Attributes["native_tool_search"]), "true") {
+		return true
 	}
-	return publication.ClaudeNativeToolSearchSupported(attrs, upstreamModel, configured)
+	entry := resolveClaudeKeyConfig(e.cfg, auth)
+	return entry != nil && entry.NativeToolSearch
 }
 
 // applyNativeToolSearchFallback removes Codex tool_search from a Responses

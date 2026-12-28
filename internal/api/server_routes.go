@@ -317,9 +317,6 @@ func (s *Server) codexAlphaSearchSelectionModel(ctx context.Context, c *gin.Cont
 	if requestPath != "" {
 		metadata[coreexecutor.RequestPathMetadataKey] = requestPath
 	}
-	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
-		metadata[coreexecutor.CallerScopeMetadataKey] = callerScope
-	}
 	resp, handled := host.RouteModel(ctx, pluginapi.ModelRouteRequest{
 		SourceFormat:   codexAlphaSearchSourceFormat,
 		RequestedModel: model,
@@ -429,21 +426,15 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	if sessionID := strings.TrimSpace(routing.ID); sessionID != "" {
 		selectionHeaders.Set("X-Session-ID", sessionID)
 	}
-	var selectionMetadata map[string]any
-	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
-		selectionMetadata = map[string]any{
-			coreexecutor.CallerScopeMetadataKey: callerScope,
-		}
-	}
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, selectionMetadata)
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, nil)
 	selectionModel, errRoute := s.codexAlphaSearchSelectionModel(ctx, c, body, strings.TrimSpace(routing.Model))
 	if errRoute != nil {
 		log.WithError(errRoute).Warn("codex alpha search: model router returned an unsupported target")
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRoute, http.StatusServiceUnavailable), gin.H{"error": errRoute.Error()})
 		return
 	}
-	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body, Metadata: selectionMetadata}
+	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body}
 	var selection *auth.HomeDispatchSelection
 	var selected *auth.Auth
 	if s.handlers.AuthManager.HomeEnabled() {

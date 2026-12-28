@@ -1,7 +1,6 @@
 package helps
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -746,47 +745,24 @@ var (
 	claudePromptIDBillingPattern = regexp.MustCompile(`\s*cc_prompt_id=[^;]+;`)
 )
 
-func resultHasNonEmptyArrayItems(r ojson.Result) bool {
-	if !r.Exists() || r.Type == ojson.Null {
-		return false
-	}
-	if !r.IsArray() {
-		return true
-	}
-	hasItem := false
-	r.ForEach(func(_, _ ojson.Result) bool {
-		hasItem = true
-		return false
-	})
-	return hasItem
-}
-
-func isClaudeProbeRequestFromFields(maxTokens, tools, messages ojson.Result) bool {
+func isClaudeProbeRequest(body []byte) bool {
+	maxTokens := ojson.GetBytesNoCopy(body, "max_tokens")
 	if !maxTokens.Exists() || maxTokens.Int() != 1 {
 		return false
 	}
-	if resultHasNonEmptyArrayItems(tools) {
+	tools := ojson.GetBytesNoCopy(body, "tools")
+	if tools.Exists() && len(tools.Array()) > 0 {
 		return false
 	}
-	if !messages.Exists() || !messages.IsArray() {
+	messages := ojson.GetBytesNoCopy(body, "messages")
+	if !messages.Exists() || !messages.IsArray() || len(messages.Array()) == 0 {
 		return true // headless preflight probe without messages
 	}
-	msgCount := 0
-	var firstMsg ojson.Result
-	messages.ForEach(func(_, msg ojson.Result) bool {
-		msgCount++
-		if msgCount == 1 {
-			firstMsg = msg
-			return true
-		}
-		return false
-	})
-	if msgCount == 0 {
-		return true // headless preflight probe without messages
-	}
-	if msgCount != 1 {
+	arr := messages.Array()
+	if len(arr) != 1 {
 		return false
 	}
+	firstMsg := arr[0]
 	if firstMsg.Get("role").String() != "user" {
 		return false
 	}
@@ -798,156 +774,105 @@ func isClaudeProbeRequestFromFields(maxTokens, tools, messages ojson.Result) boo
 	if content.IsArray() {
 		nonReminderCount := 0
 		matched := false
-		content.ForEach(func(_, part ojson.Result) bool {
+		for _, part := range content.Array() {
 			t := strings.TrimSpace(part.Get("text").String())
 			if strings.Contains(t, "<system-reminder>") {
-				return true
+				continue
 			}
 			nonReminderCount++
 			if t == "quota" || t == "test" || t == "." || t == "probe" || (t == "Hi" && part.Get("cache_control").Exists()) {
 				matched = true
 			}
-			return true
-		})
+		}
 		return nonReminderCount == 1 && matched
 	}
 	return false
 }
 
-func isClaudeProbeRequest(body []byte) bool {
-	maxTokens := ojson.GetBytesNoCopy(body, "max_tokens")
-	if !maxTokens.Exists() || maxTokens.Int() != 1 {
-		return false
-	}
-	return isClaudeProbeRequestFromFields(
-		maxTokens,
-		ojson.GetBytesNoCopy(body, "tools"),
-		ojson.GetBytesNoCopy(body, "messages"),
-	)
-}
-
-func matchesClaudeSystemTitleInstruction(t string) bool {
-	return strings.Contains(t, "naming a coding session") ||
-		strings.Contains(t, "Return a short title") ||
-		strings.Contains(t, "Write the title in the predominant language")
-}
-
-func matchesClaudeTitlePrompt(t string) bool {
-	return matchesClaudeSystemTitleInstruction(t) || strings.Contains(t, "<session>")
-}
-
 func isClaudeTitleHelperInstruction(body []byte) bool {
+	matchesTitlePrompt := func(t string) bool {
+		return strings.Contains(t, "Return a short title") ||
+			strings.Contains(t, "naming a coding session") ||
+			strings.Contains(t, "Write the title in the predominant language") ||
+			strings.Contains(t, "<session>")
+	}
 	system := ojson.GetBytesNoCopy(body, "system")
 	if system.IsArray() {
-		matched := false
-		system.ForEach(func(_, part ojson.Result) bool {
-			if matchesClaudeTitlePrompt(part.Get("text").String()) {
-				matched = true
-				return false
+		for _, part := range system.Array() {
+			if matchesTitlePrompt(part.Get("text").String()) {
+				return true
 			}
-			return true
-		})
-		if matched {
-			return true
 		}
-	} else if matchesClaudeTitlePrompt(system.String()) {
+	} else if matchesTitlePrompt(system.String()) {
 		return true
 	}
 	messages := ojson.GetBytesNoCopy(body, "messages")
 	if messages.IsArray() {
-		matched := false
-		messages.ForEach(func(_, msg ojson.Result) bool {
+		for _, msg := range messages.Array() {
 			content := msg.Get("content")
 			if content.IsArray() {
-				content.ForEach(func(_, part ojson.Result) bool {
-					if matchesClaudeTitlePrompt(part.Get("text").String()) {
-						matched = true
-						return false
+				for _, part := range content.Array() {
+					if matchesTitlePrompt(part.Get("text").String()) {
+						return true
 					}
-					return true
-				})
-			} else if matchesClaudeTitlePrompt(content.String()) {
-				matched = true
+				}
+			} else if matchesTitlePrompt(content.String()) {
+				return true
 			}
-			return !matched
-		})
-		if matched {
-			return true
 		}
 	}
 	return false
 }
 
 func isClaudeTitleHelperRequest(body []byte) bool {
-	// Even with a title output_config schema, the helper check requires at least
-	// one of the four title prompt markers below, so skip all JSON walks when
-	// none can appear (including ordinary requests that carry output_config.effort).
-	// Start needles with non-base64 bytes (' ', '<') so SIMD byte scans fly
-	// over megabytes of base64 image blocks without false first-byte matches.
-	hasEscape := hasPrintableASCIIUnicodeEscape(body)
-	hasSystemTitleMarker := hasEscape ||
-		bytes.Contains(body, []byte(" coding session")) ||
-		bytes.Contains(body, []byte(" short title")) ||
-		bytes.Contains(body, []byte(" predominant language"))
-	hasSessionTag := hasEscape || bytes.Contains(body, []byte("<session>"))
-	if !hasSystemTitleMarker && !hasSessionTag {
+	// Without an output_config key the request is a helper only if one of the
+	// system title instructions below appears, so skip the walks when none can.
+	if !jsonMayContainASCII(body, "output_config", "naming a coding session", "Return a short title",
+		"Write the title in the predominant language") {
 		return false
 	}
-	if hasEscape || bytes.Contains(body, []byte("output_config")) {
-		props := ojson.GetBytesNoCopy(body, "output_config.format.schema.properties")
-		if props.Exists() {
-			if props.Get("title").Exists() && len(props.Map()) == 1 {
-				return isClaudeTitleHelperInstruction(body)
-			}
-			return false
+	props := ojson.GetBytesNoCopy(body, "output_config.format.schema.properties")
+	if props.Exists() {
+		if props.Get("title").Exists() && len(props.Map()) == 1 {
+			return isClaudeTitleHelperInstruction(body)
 		}
-	}
-	if !hasSystemTitleMarker {
 		return false
 	}
 
 	// When structured output schema is absent, it can only be an internal helper
 	// if a system-role block (either in system or in messages) contains the title instruction.
 	// Ordinary user messages ("role": "user") without a title schema are never internal helpers.
+	matchesSystemTitleInstruction := func(t string) bool {
+		return strings.Contains(t, "naming a coding session") ||
+			strings.Contains(t, "Return a short title") ||
+			strings.Contains(t, "Write the title in the predominant language")
+	}
 	system := ojson.GetBytesNoCopy(body, "system")
 	if system.IsArray() {
-		matched := false
-		system.ForEach(func(_, part ojson.Result) bool {
-			if matchesClaudeSystemTitleInstruction(part.Get("text").String()) {
-				matched = true
-				return false
+		for _, part := range system.Array() {
+			if matchesSystemTitleInstruction(part.Get("text").String()) {
+				return true
 			}
-			return true
-		})
-		if matched {
-			return true
 		}
-	} else if matchesClaudeSystemTitleInstruction(system.String()) {
+	} else if matchesSystemTitleInstruction(system.String()) {
 		return true
 	}
 
 	messages := ojson.GetBytesNoCopy(body, "messages")
 	if messages.IsArray() {
-		matched := false
-		messages.ForEach(func(_, msg ojson.Result) bool {
+		for _, msg := range messages.Array() {
 			if msg.Get("role").String() == "system" {
 				content := msg.Get("content")
 				if content.IsArray() {
-					content.ForEach(func(_, part ojson.Result) bool {
-						if matchesClaudeSystemTitleInstruction(part.Get("text").String()) {
-							matched = true
-							return false
+					for _, part := range content.Array() {
+						if matchesSystemTitleInstruction(part.Get("text").String()) {
+							return true
 						}
-						return true
-					})
-				} else if matchesClaudeSystemTitleInstruction(content.String()) {
-					matched = true
+					}
+				} else if matchesSystemTitleInstruction(content.String()) {
+					return true
 				}
 			}
-			return !matched
-		})
-		if matched {
-			return true
 		}
 	}
 	return false
@@ -1129,17 +1054,16 @@ func InjectClaudeBillingTagsDoc(doc *ojson.Doc, prevReq, promptID string) bool {
 	return doc.Set("system.0.text", cleaned) == nil
 }
 
-// IsValidClaudeCacheControl reports whether cc is a valid ephemeral
-// cache_control JSON object.
-func IsValidClaudeCacheControl(cc ojson.Result) bool {
-	if !cc.Exists() || cc.Type == ojson.Null || !cc.IsObject() {
-		return false
+// ExtractClaudeBillingTags extracts existing cc_prev_req and cc_prompt_id values
+// from a billing header in system text, if present.
+func ExtractClaudeBillingTags(body []byte) (prevReq, promptID string) {
+	system := ojson.GetBytesNoCopy(body, "system")
+	var billingText string
+	if system.IsArray() && len(system.Array()) > 0 {
+		billingText = system.Array()[0].Get("text").String()
+	} else if system.Type == ojson.String {
+		billingText = system.String()
 	}
-	typ := cc.Get("type")
-	return typ.Type == ojson.String && typ.String() == "ephemeral"
-}
-
-func extractClaudeBillingTagsFromText(billingText string) (prevReq, promptID string) {
 	if billingText == "" || !strings.HasPrefix(billingText, "x-anthropic-billing-header:") {
 		return "", ""
 	}
@@ -1162,20 +1086,4 @@ func extractClaudeBillingTagsFromText(billingText string) (prevReq, promptID str
 		}
 	}
 	return prevReq, promptID
-}
-
-// ExtractClaudeBillingTags extracts existing cc_prev_req and cc_prompt_id values
-// from a billing header in system text, if present.
-func ExtractClaudeBillingTags(body []byte) (prevReq, promptID string) {
-	system := ojson.GetBytesNoCopy(body, "system")
-	var billingText string
-	if system.IsArray() {
-		system.ForEach(func(_, part ojson.Result) bool {
-			billingText = part.Get("text").String()
-			return false
-		})
-	} else if system.Type == ojson.String {
-		billingText = system.String()
-	}
-	return extractClaudeBillingTagsFromText(billingText)
 }

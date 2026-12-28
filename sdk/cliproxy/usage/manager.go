@@ -35,7 +35,6 @@ type Record struct {
 	Provider      string
 	// BaseURL stores the configured upstream base URL when available.
 	BaseURL string
-	UpstreamTarget
 	// ExecutorType stores the concrete executor type that handled the request.
 	ExecutorType string
 	Model        string

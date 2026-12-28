@@ -237,25 +237,13 @@ func shouldUpgradeClaudeDeviceProfile(candidate, current ClaudeDeviceProfile) bo
 	return candidate.version.Compare(current.version) > 0
 }
 
-// plausibleClaudeCLIVersion checks the incoming version before any device profile
-// pinning. A configured minimum never changes the baseline's release line.
-func plausibleClaudeCLIVersion(candidate, baseline claudeCLIVersion, cfg *config.Config) bool {
-	if candidate.major != baseline.major || candidate.minor != baseline.minor {
-		return false
-	}
-	floor := baseline.patch
-	// Preserve compatibility with clients accepted before these baseline upgrades.
-	if baseline.major == 2 && baseline.minor == 1 && (baseline.patch == 351 || baseline.patch == 354) {
-		floor = 321
-	}
-	if cfg != nil && cfg.ClaudeHeaderDefaults.MinNativeVersion != "" {
-		raw := strings.TrimSpace(cfg.ClaudeHeaderDefaults.MinNativeVersion)
-		minimum, ok := parseClaudeSemver(raw)
-		if ok && claudePackageVersionPattern.MatchString(raw) && minimum.major == baseline.major && minimum.minor == baseline.minor {
-			floor = minimum.patch
-		}
-	}
-	return candidate.patch >= floor
+// plausibleClaudeCLIVersion treats the baseline as a floor for patch releases.
+// Claude Code auto-updates in the background; allow newer patch versions in the
+// same major/minor line to preserve native passthrough and prompt caching.
+func plausibleClaudeCLIVersion(candidate, baseline claudeCLIVersion) bool {
+	return candidate.major == baseline.major &&
+		candidate.minor == baseline.minor &&
+		candidate.patch >= baseline.patch
 }
 
 func parseClaudeSemver(raw string) (claudeCLIVersion, bool) {
@@ -316,15 +304,20 @@ func meetsClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfile) b
 		candidate.RuntimeVersion == baseline.RuntimeVersion
 }
 
-func plausibleClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfile, cfg *config.Config) bool {
+func plausibleClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfile) bool {
 	if candidate.UserAgent == "" || !candidate.hasVersion || baseline.UserAgent == "" || !baseline.hasVersion {
 		return false
 	}
+	floor := baseline.version
 	entrypoint, _ := parseClaudeCodeUserAgentDetails(candidate.UserAgent)
 	if entrypoint != "cli" && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
 		return false
 	}
-	return plausibleClaudeCLIVersion(candidate.version, baseline.version, cfg) &&
+	if floor == (claudeCLIVersion{major: 2, minor: 1, patch: 354}) ||
+		floor == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
+		floor.patch = 321
+	}
+	return plausibleClaudeCLIVersion(candidate.version, floor) &&
 		candidate.PackageVersion == baseline.PackageVersion &&
 		candidate.RuntimeVersion == baseline.RuntimeVersion
 }
@@ -362,7 +355,7 @@ func normalizeClaudeDeviceProfile(profile, baseline ClaudeDeviceProfile) ClaudeD
 	return profile
 }
 
-func extractClaudeDeviceProfile(headers http.Header, baseline ClaudeDeviceProfile) (ClaudeDeviceProfile, bool) {
+func extractClaudeDeviceProfile(headers http.Header, cfg *config.Config) (ClaudeDeviceProfile, bool) {
 	if headers == nil {
 		return ClaudeDeviceProfile{}, false
 	}
@@ -372,6 +365,7 @@ func extractClaudeDeviceProfile(headers http.Header, baseline ClaudeDeviceProfil
 		return ClaudeDeviceProfile{}, false
 	}
 
+	baseline := defaultClaudeDeviceProfile(cfg)
 	packageVersion := firstNonEmptyHeader(headers, "X-Stainless-Package-Version", baseline.PackageVersion)
 	if !claudePackageVersionPattern.MatchString(packageVersion) {
 		packageVersion = baseline.PackageVersion
@@ -498,7 +492,18 @@ func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, hea
 
 	now := time.Now()
 	baseline := defaultClaudeDeviceProfile(cfg)
-	scopeProfile, hasCandidate := extractClaudeDeviceProfile(headers, baseline)
+	candidate, hasCandidate := extractClaudeDeviceProfile(headers, cfg)
+	scopeProfile := ClaudeDeviceProfile{}
+	if hasCandidate {
+		scopeProfile = candidate
+		candidate = pinClaudeDeviceProfilePlatform(candidate, baseline)
+		if plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
+			candidate = normalizeClaudeDeviceProfile(candidate, baseline)
+		}
+	}
+	if hasCandidate && !plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
+		hasCandidate = false
+	}
 	cacheKey := claudeDeviceProfileCacheKey(auth, apiKey, scopeProfile, cfg)
 
 	claudeDeviceProfileCacheMu.RLock()
@@ -506,8 +511,7 @@ func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, hea
 	cachedValid := hasCached && entry.expire.After(now) && entry.profile.UserAgent != ""
 	claudeDeviceProfileCacheMu.RUnlock()
 
-	if hasCandidate && plausibleClaudeDeviceProfileBaseline(scopeProfile, baseline, cfg) {
-		candidate := normalizeClaudeDeviceProfile(scopeProfile, baseline)
+	if hasCandidate {
 		if ClaudeDeviceProfileBeforeCandidateStore != nil {
 			ClaudeDeviceProfileBeforeCandidateStore(candidate)
 		}
@@ -551,12 +555,23 @@ func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, hea
 
 func resolveClaudeDeviceProfileHome(ctx context.Context, client claudeDeviceProfileKVClient, auth *cliproxyauth.Auth, apiKey string, headers http.Header, cfg *config.Config) (ClaudeDeviceProfile, error) {
 	baseline := defaultClaudeDeviceProfile(cfg)
-	scopeProfile, hasCandidate := extractClaudeDeviceProfile(headers, baseline)
+	candidate, hasCandidate := extractClaudeDeviceProfile(headers, cfg)
+	scopeProfile := ClaudeDeviceProfile{}
+	if hasCandidate {
+		scopeProfile = candidate
+		candidate = pinClaudeDeviceProfilePlatform(candidate, baseline)
+		if plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
+			candidate = normalizeClaudeDeviceProfile(candidate, baseline)
+		}
+	}
+	if hasCandidate && !plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
+		hasCandidate = false
+	}
+
 	valueKey := claudeDeviceProfileKVKey(auth, apiKey, scopeProfile, cfg)
-	if !hasCandidate || !plausibleClaudeDeviceProfileBaseline(scopeProfile, baseline, cfg) {
+	if !hasCandidate {
 		return readClaudeDeviceProfileFromHome(ctx, client, valueKey, baseline)
 	}
-	candidate := normalizeClaudeDeviceProfile(scopeProfile, baseline)
 
 	lockKey := claudeDeviceProfileLockKVKey(auth, apiKey, scopeProfile, cfg)
 	gotLock, errLock := client.KVSetNX(ctx, lockKey, []byte("1"), claudeDeviceProfileLockTTL)

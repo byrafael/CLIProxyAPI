@@ -12,7 +12,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/gemini"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
@@ -293,7 +292,7 @@ func TestApplyModelPrefixes_PreservesExplicitPublishedNames(t *testing.T) {
 				}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					published := publication.ApplyModelPrefixes(models, "team", tc.force)
+					published := applyModelPrefixes(models, "team", tc.force)
 					if len(published) != len(tc.want) {
 						t.Fatalf("published %d routes, want %d", len(published), len(tc.want))
 					}
@@ -315,7 +314,7 @@ func TestApplyModelPrefixes_PreservesMetadataModelID(t *testing.T) {
 		{ID: "codex-main", MetadataModelID: "gpt-6-astra", NativeCapabilities: &registry.NativeCapabilities{WebSearch: &webSearch}},
 	}
 
-	out := publication.ApplyModelPrefixes(models, "1", false)
+	out := applyModelPrefixes(models, "1", false)
 	if len(out) != 4 {
 		t.Fatalf("expected 4 models (2 unprefixed + 2 prefixed), got %d", len(out))
 	}
@@ -351,7 +350,7 @@ func TestApplyModelPrefixes_RewritesModelInfoNameForGeminiEndpoints(t *testing.T
 		{ID: "gemini-3.8-flash", Name: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash"},
 	}
 
-	out := publication.ApplyModelPrefixes(models, "gcp", false)
+	out := applyModelPrefixes(models, "gcp", false)
 	if len(out) != 4 {
 		t.Fatalf("expected 4 models (2 unprefixed + 2 prefixed), got %d", len(out))
 	}
@@ -456,7 +455,7 @@ func TestApplyModelPrefixes_RewritesModelInfoNameForGeminiEndpoints(t *testing.T
 		t.Fatalf("GET /v1beta/models/gemini-4-argon status = %d, want 200 when force-model-prefix is false", unprefixedRec.Code)
 	}
 
-	forcedOut := publication.ApplyModelPrefixes(models, "gcp", true)
+	forcedOut := applyModelPrefixes(models, "gcp", true)
 	if len(forcedOut) != 2 {
 		t.Fatalf("expected 2 forced-prefix models, got %d", len(forcedOut))
 	}

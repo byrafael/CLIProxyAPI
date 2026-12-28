@@ -1,5 +1,7 @@
 package auth
 
+import "time"
+
 // pickWeightedPoolLocked consumes the scheduler's ID-sorted, immutable ready
 // snapshots without cloning the whole pool. Legacy and fast-path selections use
 // the same selector-owned credits, including pending reservations.
@@ -24,6 +26,12 @@ func (s *authScheduler) pickWeightedPoolLocked(route string, priority int, trans
 		auths = append(auths, entry.auth)
 		ids = append(ids, entry.auth.ID)
 		weights = append(weights, entry.meta.weight)
+	}
+	if s.weightedSelector.ResetWeighted {
+		resetWeights := resetWeightVector(auths, time.Now())
+		for i, id := range ids {
+			weights[i] = resetWeights[id]
+		}
 	}
 	picked, reservation := s.weightedSelector.reservePoolScoped(route, priority, transportClass, auths, weights, ids, pinnedAuthID)
 	if picked == nil {

@@ -24,7 +24,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -98,21 +97,6 @@ func NewHandler(authManager *auth.Manager, cfg *config.Config) *Handler {
 		log.WithError(errUpdate).Error("failed to configure Codex Live media relay")
 	}
 	return handler
-}
-
-// Live requests have no executor usage reporter. Scope the observation to the
-// rejected response, not to the entire session or to credential preparation.
-func liveResponseContext(ctx context.Context, response *http.Response, wsURL string) context.Context {
-	var observer usage.UpstreamObserver
-	if response != nil {
-		if wsURL != "" {
-			observer.ObserveWebsocket(wsURL)
-		} else {
-			// The response request reflects the last HTTP hop after redirects.
-			observer.ObserveHTTP(response.Request)
-		}
-	}
-	return observer.WithContext(ctx)
 }
 
 // UpdateConfig atomically applies Codex Live media relay settings to new sessions.
@@ -258,9 +242,8 @@ func (h *Handler) Handle(c *gin.Context) {
 	selectionOpts := coreexecutor.Options{
 		Headers:         liveSelectionHeaders(c),
 		OriginalRequest: body,
-		Metadata:        liveSelectionMetadata(c, nil),
 	}
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, selectionOpts.Metadata)
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, nil)
 	selection, selected, errSelect := h.selectOAuth(ctx, model, selectionOpts)
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)
@@ -392,7 +375,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	if selection != nil {
 		if errBind := selection.Bind(closeResponseBody); errBind != nil {
 			if resp.StatusCode == http.StatusUnauthorized {
-				h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, resp, ""), selected, "codex", model)
+				h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", model)
 			}
 			selection.End("response_bind_failed")
 			writeLiveError(c, http.StatusServiceUnavailable, errBind.Error())
@@ -406,7 +389,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	if errResponse != nil {
 		helps.AppendAPIResponseChunk(ctx, runtimeConfig, responseBody)
 		if selection != nil && resp.StatusCode == http.StatusUnauthorized {
-			h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, resp, ""), selected, "codex", model, responseBody)
+			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", model, responseBody)
 		}
 		helps.RecordAPIResponseError(ctx, runtimeConfig, errResponse)
 		message := "Failed to read Codex live response"
@@ -420,7 +403,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	}
 	helps.AppendAPIResponseChunk(ctx, runtimeConfig, responseBody)
 	if selection != nil && resp.StatusCode == http.StatusUnauthorized {
-		h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, resp, ""), selected, "codex", model, responseBody)
+		h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", model, responseBody)
 		log.WithField("status", resp.StatusCode).Warnf("codex live upstream request failed: %s", logging.SafeDiagnosticForLog(string(responseBody)))
 	}
 	responseBodyToWrite := responseBody
@@ -525,20 +508,6 @@ func mediaCredentialName(selected *auth.Auth, authIndex string) string {
 		}
 	}
 	return strings.TrimSpace(authIndex)
-}
-
-func liveSelectionMetadata(c *gin.Context, base map[string]any) map[string]any {
-	callerScope := handlers.RequestCallerScope(c)
-	if callerScope == "" {
-		return base
-	}
-	if base == nil {
-		return map[string]any{
-			coreexecutor.CallerScopeMetadataKey: callerScope,
-		}
-	}
-	base[coreexecutor.CallerScopeMetadataKey] = callerScope
-	return base
 }
 
 func (h *Handler) selectOAuth(ctx context.Context, model string, opts coreexecutor.Options) (*auth.HomeDispatchSelection, *auth.Auth, error) {

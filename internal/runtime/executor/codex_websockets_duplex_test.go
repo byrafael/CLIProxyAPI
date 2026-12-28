@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,11 +130,7 @@ func TestCodexWebsocketContinuationUsageEffort(t *testing.T) {
 						}
 					}
 				}
-				record := capture.await(t)
-				if record.UpstreamEndpoint != "/responses" || record.UpstreamOrigin != "ws"+strings.TrimPrefix(server.URL, "http") || record.UpstreamTransport != "websocket" {
-					t.Errorf("r%d destination = %+v", i, record.UpstreamTarget)
-				}
-				if got := record.ReasoningEffort; got != turn.want {
+				if got := capture.await(t).ReasoningEffort; got != turn.want {
 					t.Errorf("r%d usage effort = %q, want %q", i, got, turn.want)
 				}
 			}
@@ -322,9 +317,6 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 			ids := make(map[string]bool)
 			for turn := range 3 {
 				record := capture.await(t)
-				if record.UpstreamEndpoint != "/responses" || record.UpstreamTransport != "websocket" {
-					t.Errorf("turn %d destination = %+v", turn, record.UpstreamTarget)
-				}
 				if record.HomeSelection == nil || record.HomeSelection.Reused != (turn > 0) || record.HomeSelection.Model != "home-route" {
 					t.Fatalf("turn %d accounting=%+v", turn, record.HomeSelection)
 				}

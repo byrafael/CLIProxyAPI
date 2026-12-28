@@ -1471,8 +1471,7 @@ func TestUpdateAntigravityCreditsBalanceForTask_HostAndCustomHeaders(t *testing.
 			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
 		})
 		auth := &cliproxyauth.Auth{
-			ID:       "auth-issue7820-custom-headers",
-			Metadata: map[string]any{"oauth_client": "unified"},
+			ID: "auth-issue7820-custom-headers",
 			Attributes: map[string]string{
 				"base_url":               "https://proxy.example.com:8443",
 				"header:X-Custom-Header": "custom-123",
@@ -1485,9 +1484,6 @@ func TestUpdateAntigravityCreditsBalanceForTask_HostAndCustomHeaders(t *testing.
 			gotURL = req.URL.String()
 			gotHost = req.Host
 			gotCustom = req.Header.Get("X-Custom-Header")
-			if got := req.Header.Get("X-Aicode-Account-Track"); got != "consumer" {
-				t.Errorf("credits account track = %q, want consumer", got)
-			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),

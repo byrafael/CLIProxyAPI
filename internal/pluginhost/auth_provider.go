@@ -990,13 +990,7 @@ func authPortalHints(auth *coreauth.Auth) []string {
 	return out
 }
 
-// CanRefreshAuth checks the live refresh route without recording a portal binding.
-func (h *Host) CanRefreshAuth(auth *coreauth.Auth) bool {
-	record, provider := h.authProviderCredentialEntryForAuth(auth, false)
-	return record != nil && provider != nil && h.recordCurrent(*record)
-}
-
-func (h *Host) authProviderCredentialEntryForAuth(auth *coreauth.Auth, bindPortal bool) (*capabilityRecord, pluginapi.AuthProvider) {
+func (h *Host) authProviderCredentialEntryForAuth(auth *coreauth.Auth) (*capabilityRecord, pluginapi.AuthProvider) {
 	if h == nil || auth == nil {
 		return nil, nil
 	}
@@ -1011,9 +1005,7 @@ func (h *Host) authProviderCredentialEntryForAuth(auth *coreauth.Auth, bindPorta
 				if explicitOwner, _ := h.authProviderEntry(credProv); explicitOwner != nil && explicitOwner.id != record.id {
 					continue
 				}
-				if bindPortal {
-					h.recordCredentialProvider(record.id, credProv, hint)
-				}
+				h.recordCredentialProvider(record.id, credProv, hint)
 			}
 			copyRecord := record
 			return &copyRecord, portalAuthProv
@@ -1029,7 +1021,7 @@ func (h *Host) RefreshAuth(ctx context.Context, auth *coreauth.Auth) (refreshed 
 	if h == nil || auth == nil {
 		return nil, false, nil
 	}
-	record, authProv := h.authProviderCredentialEntryForAuth(auth, true)
+	record, authProv := h.authProviderCredentialEntryForAuth(auth)
 	if record == nil || authProv == nil {
 		return nil, false, nil
 	}

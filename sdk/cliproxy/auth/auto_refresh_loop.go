@@ -281,11 +281,6 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	next, shouldSchedule := manager.nextRefreshCheckAt(now, auth, l.interval)
 	shouldRefresh := manager.shouldRefresh(auth, now)
 	exec, _ := manager.executorLocked(executorKeyFromAuth(auth))
-	hasExecutor := exec != nil
-	if !hasExecutor && shouldSchedule && shouldRefresh {
-		plugin, _ := manager.refreshRoute(auth, now)
-		hasExecutor = plugin != nil
-	}
 	registrationEpoch := auth.RegistrationEpoch
 	manager.mu.RUnlock()
 
@@ -306,7 +301,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		return
 	}
 
-	if !hasExecutor {
+	if exec == nil {
 		l.upsert(authID, now.Add(l.interval))
 		return
 	}
@@ -407,8 +402,13 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	delete(l.index, authID)
 }
 
+// nextRefreshCheckAt excludes local Codex credentials that cannot renew before
+// evaluating generic expiry-based scheduling. Home can renew without a local RT.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	check := m.antigravityRefreshPolicy(auth).CredentialCheck(auth, now, interval, true, m.refreshCapabilities(auth))
+	if m.codexAutoRefreshUnavailable(auth, now) || m.shouldSkipAntigravityTOSRefresh(auth) {
+		return time.Time{}, false
+	}
+	check := m.antigravityRefreshPolicy(auth).CredentialCheck(auth, now, interval, true, standaloneRefreshCapabilities(auth))
 	return check.Next, !check.Next.IsZero()
 }
 

@@ -481,9 +481,8 @@ func (s *Service) updateCoreAuthForModelRegistration(ctx context.Context, existi
 		}
 	}
 	if !auth.HasFileSnapshot() && !existing.Disabled && existing.Status != coreauth.StatusDisabled && !auth.Disabled && auth.Status != coreauth.StatusDisabled {
-		credChanged := coreauth.CredentialsChanged(existing, auth)
-		auth.LastRefreshedAt = coreauth.ReconcileLastRefreshedAt(existing, auth, credChanged)
-		if !credChanged {
+		if !coreauth.CredentialsChanged(existing, auth) {
+			auth.LastRefreshedAt = existing.LastRefreshedAt
 			auth.NextRefreshAfter = existing.NextRefreshAfter
 		}
 		if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {

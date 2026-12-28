@@ -200,16 +200,16 @@ func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 }
 
 // ClaudeHeaderDefaults configures the measured Claude Code software baseline.
-// MinNativeVersion overrides the native client floor within the UserAgent's major/minor
-// line without changing the outbound baseline. Stabilized profiles pin software, OS,
-// and Arch to the configured values. Timeout remains a fallback.
+// Verified native requests preserve their entrypoint and software shape only when their
+// Claude Code, package, and runtime versions exactly match this baseline; unmeasured
+// versions use the configured values. Timeout remains a fallback. Stabilized profiles
+// also pin OS and Arch and never learn newer software versions automatically.
 // NativeEntrypoints extends the built-in native Claude Code entrypoint allowlist.
 // AnthropicBetaStrip and AnthropicBetaAppend are exact-name operator overrides applied
 // to the final Anthropic-Beta set; InjectDiagnostics and ClientRequestID tune the
 // first-party Claude Code CLI request shape.
 type ClaudeHeaderDefaults struct {
 	UserAgent              string   `yaml:"user-agent" json:"user-agent"`
-	MinNativeVersion       string   `yaml:"min-native-version" json:"min-native-version,omitempty"`
 	PackageVersion         string   `yaml:"package-version" json:"package-version"`
 	RuntimeVersion         string   `yaml:"runtime-version" json:"runtime-version"`
 	OS                     string   `yaml:"os" json:"os"`
@@ -864,6 +864,10 @@ func NormalizeRoutingStrategy(strategy string) (string, bool) {
 		return "weighted-round-robin", true
 	case "fill-first", "fillfirst", "ff":
 		return "fill-first", true
+	case "earliest-reset-first":
+		return "earliest-reset-first", true
+	case "reset-weighted-round-robin":
+		return "reset-weighted-round-robin", true
 	default:
 		return "", false
 	}
@@ -872,7 +876,7 @@ func NormalizeRoutingStrategy(strategy string) (string, bool) {
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	// Strategy selects the credential selection strategy.
-	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first".
+	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first", "earliest-reset-first", "reset-weighted-round-robin".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 
 	// SessionAffinity enables universal session-sticky routing for all clients.
@@ -914,6 +918,76 @@ type RoutingConfig struct {
 	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
 	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+
+	// QuotaRecheckInterval sets how often Codex credentials in a quota cooldown are checked
+	// against the upstream usage endpoint. A credential whose usage window has been reset
+	// upstream leaves cooldown early instead of waiting for the stored end time.
+	// Accepts duration strings like "10m". Empty or non-positive disables the recheck.
+	QuotaRecheckInterval string `yaml:"quota-recheck-interval,omitempty" json:"quota-recheck-interval,omitempty"`
+
+	// PriorityRules temporarily adjusts credential priority when a credential matches
+	// the configured provider and email. Rules stop applying at expires-at.
+	PriorityRules []RoutingPriorityRule `yaml:"priority-rules,omitempty" json:"priority-rules,omitempty"`
+
+	// ResetCreditAutoRedeemLead sets how long before a Codex rate-limit reset credit
+	// expires the proxy redeems it, so an expiring credit is never lost. Only the
+	// credit inside its own lead window is redeemed; later credits are left alone.
+	// Accepts duration strings like "30s". Empty uses 30s; zero or negative disables.
+	ResetCreditAutoRedeemLead string `yaml:"reset-credit-auto-redeem-lead,omitempty" json:"reset-credit-auto-redeem-lead,omitempty"`
+}
+
+// RoutingPriorityRule describes a configuration-owned temporary credential priority adjustment.
+type RoutingPriorityRule struct {
+	Provider      string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Email         string `yaml:"email,omitempty" json:"email,omitempty"`
+	PriorityBoost int    `yaml:"priority-boost,omitempty" json:"priority-boost,omitempty"`
+	ExpiresAt     string `yaml:"expires-at,omitempty" json:"expires-at,omitempty"`
+}
+
+// Validate checks the fields that control temporary routing priority.
+func (r RoutingPriorityRule) Validate() error {
+	if strings.TrimSpace(r.Provider) == "" && strings.TrimSpace(r.Email) == "" {
+		return fmt.Errorf("routing priority rule must specify provider or email")
+	}
+	if r.PriorityBoost <= 0 {
+		return fmt.Errorf("routing priority rule priority-boost must be positive")
+	}
+	if expiry := strings.TrimSpace(r.ExpiresAt); expiry != "" {
+		if _, err := time.Parse(time.RFC3339, expiry); err != nil {
+			return fmt.Errorf("routing priority rule expires-at %q: %w", r.ExpiresAt, err)
+		}
+	}
+	return nil
+}
+
+// ValidatePriorityRules validates all configured temporary routing adjustments.
+func (c RoutingConfig) ValidatePriorityRules() error {
+	for index, rule := range c.PriorityRules {
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("routing.priority-rules[%d]: %w", index, err)
+		}
+	}
+	return nil
+}
+
+// DefaultResetCreditAutoRedeemLead is the auto-redeem lead when none is configured.
+const DefaultResetCreditAutoRedeemLead = 30 * time.Second
+
+// EffectiveResetCreditAutoRedeemLead returns the configured lead, the default when
+// unset or invalid, or zero when auto-redeem is disabled.
+func (c RoutingConfig) EffectiveResetCreditAutoRedeemLead() time.Duration {
+	raw := strings.TrimSpace(c.ResetCreditAutoRedeemLead)
+	if raw == "" {
+		return DefaultResetCreditAutoRedeemLead
+	}
+	lead, err := time.ParseDuration(raw)
+	if err != nil {
+		return DefaultResetCreditAutoRedeemLead
+	}
+	if lead <= 0 {
+		return 0
+	}
+	return lead
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.

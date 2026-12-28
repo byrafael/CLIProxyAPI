@@ -1911,14 +1911,13 @@ var numericSchemaConstraintKeywords = []string{
 
 // NormalizeJSONSchemaNumericConstraints converts string-encoded integer values on JSON Schema
 // numeric constraint keywords (minLength, maxLength, minItems, maxItems, minProperties,
-// maxProperties) to JSON numbers, and converts Google Protobuf Schema.Type enum values
-// (both numeric 1..7 and uppercase strings such as "OBJECT"/"STRING") on schema "type"
-// keywords to standard lowercase JSON Schema type strings.
+// maxProperties) to JSON numbers, and converts numeric Google Protobuf Schema.Type enum values
+// (1..7) on schema "type" keywords to standard lowercase JSON Schema type strings.
 // Google's Protobuf Schema wire/JSON format can emit int64 constraints as strings and enum
-// types as integers or uppercase names, whereas standard JSON Schema carriers (such as
-// parametersJsonSchema and responseJsonSchema) require numeric constraints and lowercase type names.
+// types as integers, whereas standard JSON Schema carriers (such as parametersJsonSchema)
+// require numeric constraints and string type names.
 func NormalizeJSONSchemaNumericConstraints(jsonStr string) string {
-	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasProtoSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
+	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasNumericSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
 		return jsonStr
 	}
 	root := ojson.Parse(jsonStr)
@@ -1945,7 +1944,7 @@ func NormalizeJSONSchemaNumericConstraintsDoc(doc *ojson.Doc, basePath string) b
 		return false
 	}
 	raw := node.Raw
-	if !hasNumericSchemaConstraintKeyword(raw) && !hasProtoSchemaTypeCandidate(raw) && !strings.Contains(raw, `\u`) && !strings.Contains(raw, `\U`) {
+	if !hasNumericSchemaConstraintKeyword(raw) && !hasNumericSchemaTypeCandidate(raw) && !strings.Contains(raw, `\u`) && !strings.Contains(raw, `\U`) {
 		return false
 	}
 	changed := false
@@ -1958,12 +1957,6 @@ func NormalizeJSONSchemaNumericConstraintsDoc(doc *ojson.Doc, basePath string) b
 						if doc.Set(path, typeName) == nil {
 							changed = true
 						}
-					}
-				}
-			} else if val.Type == ojson.String {
-				if typeName, okType := protoUppercaseSchemaTypes[val.Str]; okType {
-					if doc.Set(path, typeName) == nil {
-						changed = true
 					}
 				}
 			}
@@ -1996,10 +1989,6 @@ func normalizeNumericSchemaNodeDoc(raw string, node ojson.Result, prefix string,
 						_ = ensureDoc().Set(path, typeName)
 					}
 				}
-			} else if val.Type == ojson.String {
-				if typeName, okType := protoUppercaseSchemaTypes[val.Str]; okType {
-					_ = ensureDoc().Set(path, typeName)
-				}
 			}
 		case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
 			if val.Type == ojson.String {
@@ -2030,7 +2019,7 @@ func walkJSONSchemaFields(node ojson.Result, prefix string, visit func(string, o
 		case "additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems",
 			"if", "then", "else", "not", "contains", "propertyNames", "contentSchema":
 			walkJSONSchemaFields(val, path, visit)
-		case "items", "prefixItems", "anyOf", "any_of", "oneOf", "allOf":
+		case "items", "prefixItems", "anyOf", "oneOf", "allOf":
 			if name == "items" && val.IsObject() {
 				walkJSONSchemaFields(val, path, visit)
 			} else if val.IsArray() {
@@ -2094,7 +2083,7 @@ func hasNumericSchemaConstraintKeyword(jsonStr string) bool {
 	return false
 }
 
-func hasProtoSchemaTypeCandidate(jsonStr string) bool {
+func hasNumericSchemaTypeCandidate(jsonStr string) bool {
 	const token = `"type"`
 	search := jsonStr
 	for {
@@ -2111,13 +2100,8 @@ func hasProtoSchemaTypeCandidate(jsonStr string) bool {
 			for i < len(search) && isJSONWhitespace(search[i]) {
 				i++
 			}
-			if i < len(search) {
-				if search[i] >= '1' && search[i] <= '7' {
-					return true
-				}
-				if search[i] == '"' && i+1 < len(search) && search[i+1] >= 'A' && search[i+1] <= 'Z' {
-					return true
-				}
+			if i < len(search) && search[i] >= '1' && search[i] <= '7' {
+				return true
 			}
 		}
 		search = search[idx+len(token):]

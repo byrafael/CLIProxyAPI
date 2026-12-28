@@ -319,9 +319,6 @@ func (h *Host) listAuthFilesFromDisk() ([]pluginapi.HostAuthFileEntry, error) {
 				if websockets, okWebsockets := parseWebsocketsValue(metadata["websockets"]); okWebsockets {
 					fileEntry.Websockets = websockets
 				}
-				if lastRefresh, okRefresh := coreauth.LastRefreshTimestampFromMetadata(metadata); okRefresh {
-					fileEntry.LastRefresh = lastRefresh
-				}
 				if disabled, okDisabled := parseBoolValue(metadata["disabled"]); okDisabled && disabled {
 					fileEntry.Disabled = true
 					fileEntry.Status = string(coreauth.StatusDisabled)
@@ -499,7 +496,6 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 	} else {
 		disabled = false
 	}
-	lastRefreshedAt, _ := coreauth.LastRefreshTimestampFromMetadata(metadata)
 	auth := &coreauth.Auth{
 		ID:       authID,
 		Provider: provider,
@@ -512,10 +508,12 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 			coreauth.AttributeSource:        path,
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
 		},
-		Metadata:        metadata,
-		CreatedAt:       now,
-		UpdatedAt:       now,
-		LastRefreshedAt: lastRefreshedAt,
+		Metadata:  metadata,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if existing != nil {
+		preserveExistingAuthState(auth, existing)
 	}
 	if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
 		return nil, fmt.Errorf("invalid auth weight: %w", errWeight)
@@ -524,9 +522,6 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 	coreauth.ApplyCustomHeadersFromMetadata(auth)
 	if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
 		auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
-	}
-	if existing != nil {
-		preserveExistingAuthState(auth, existing)
 	}
 	return []*coreauth.Auth{auth}, nil
 }
@@ -613,15 +608,6 @@ func (h *Host) finalizePluginParsedAuths(out []*coreauth.Auth, metadata map[stri
 			coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
 		}
 		coreauth.ApplyCustomHeadersFromMetadata(auth)
-		if auth.LastRefreshedAt.IsZero() {
-			if ts := auth.EffectiveLastRefreshedAt(); !ts.IsZero() {
-				auth.LastRefreshedAt = ts
-			} else if !coreauth.IsPluginVirtualAuth(auth) {
-				if ts, ok := coreauth.LastRefreshTimestampFromMetadata(metadata); ok {
-					auth.LastRefreshedAt = ts
-				}
-			}
-		}
 		if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {
 			preserveExistingAuthState(auth, existing)
 		}
@@ -636,12 +622,9 @@ func preserveExistingAuthState(dst, existing *coreauth.Auth) {
 	if !existing.CreatedAt.IsZero() {
 		dst.CreatedAt = existing.CreatedAt
 	}
-	credChanged := coreauth.CredentialsChanged(existing, dst)
-	dst.LastRefreshedAt = coreauth.ReconcileLastRefreshedAt(existing, dst, credChanged)
-	if !credChanged {
-		dst.NextRefreshAfter = existing.NextRefreshAfter
-	}
+	dst.LastRefreshedAt = existing.LastRefreshedAt
 	dst.NextRetryAfter = existing.NextRetryAfter
+	dst.NextRefreshAfter = existing.NextRefreshAfter
 	dst.Runtime = existing.Runtime
 	if !existing.Disabled && existing.Status != coreauth.StatusDisabled && !dst.Disabled && dst.Status != coreauth.StatusDisabled {
 		if len(dst.ModelStates) == 0 && len(existing.ModelStates) > 0 {
@@ -837,8 +820,8 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 		entry.ModTime = auth.UpdatedAt
 		entry.UpdatedAt = auth.UpdatedAt
 	}
-	if lastRefresh := auth.EffectiveLastRefreshedAt(); !lastRefresh.IsZero() {
-		entry.LastRefresh = lastRefresh
+	if !auth.LastRefreshedAt.IsZero() {
+		entry.LastRefresh = auth.LastRefreshedAt
 	}
 	if !auth.NextRetryAfter.IsZero() {
 		entry.NextRetryAfter = auth.NextRetryAfter

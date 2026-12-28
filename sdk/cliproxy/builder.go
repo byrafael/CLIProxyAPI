@@ -323,7 +323,6 @@ func (b *Builder) Build() (*Service, error) {
 	coreManager.SetOAuthModelAlias(b.cfg.OAuthModelAlias)
 	if pluginHost != nil {
 		coreManager.SetPluginScheduler(pluginHost)
-		coreManager.SetPluginAuthRefresher(pluginHost)
 		coreManager.SetHomePluginExecutorResolver(pluginHost)
 	}
 	if b.resultPolicy != nil {

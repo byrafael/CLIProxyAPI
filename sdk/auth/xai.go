@@ -84,20 +84,25 @@ func (a XAIAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *L
 		return nil, fmt.Errorf("xai: %w", errWait)
 	}
 
-	return buildXAILoginRecord(authSvc, bundle)
+	return buildXAILoginRecord(ctx, authSvc, bundle)
 }
 
-func buildXAILoginRecord(authSvc *xaiauth.XAIAuth, bundle *xaiauth.AuthBundle) (*coreauth.Auth, error) {
+func buildXAILoginRecord(ctx context.Context, authSvc *xaiauth.XAIAuth, bundle *xaiauth.AuthBundle) (*coreauth.Auth, error) {
 	tokenStorage := authSvc.CreateTokenStorage(bundle)
 	if tokenStorage == nil || strings.TrimSpace(tokenStorage.AccessToken) == "" {
 		return nil, fmt.Errorf("xai token storage missing access token")
 	}
 
-	fileName := xaiauth.CredentialFileName(tokenStorage.Email, tokenStorage.Subject)
+	if err := authSvc.ResolveAccountContext(ctx, tokenStorage); err != nil {
+		return nil, err
+	}
+	fileName := xaiauth.CredentialFileNameForStorage(tokenStorage)
 	label := strings.TrimSpace(tokenStorage.Email)
 	if label == "" {
 		label = "xAI"
 	}
+
+	label += " (" + tokenStorage.SubscriptionTier + ")"
 
 	metadata := map[string]any{
 		"type":           "xai",
@@ -111,6 +116,9 @@ func buildXAILoginRecord(authSvc *xaiauth.XAIAuth, bundle *xaiauth.AuthBundle) (
 		"base_url":       tokenStorage.BaseURL,
 		"token_endpoint": tokenStorage.TokenEndpoint,
 		"auth_kind":      "oauth",
+	}
+	for key, value := range tokenStorage.AccountMetadata() {
+		metadata[key] = value
 	}
 	if tokenStorage.Email != "" {
 		metadata["email"] = tokenStorage.Email

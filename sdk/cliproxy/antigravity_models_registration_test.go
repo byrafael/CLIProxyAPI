@@ -19,7 +19,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
@@ -1540,7 +1539,7 @@ func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) 
 			name: "extracted_and_cloned_after_group_clear",
 			build: func() antigravityModelCapabilityHints {
 				h := baseHints()
-				h.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), groups)
+				h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
 				return h.clone()
 			},
 		},
@@ -1572,8 +1571,8 @@ func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) 
 	t.Run("explicit_false_overrides_both_static_and_dynamic_including_web_search_ids", func(t *testing.T) {
 		h := baseHints()
 		h.WebSearchModelIDs["gemini-4-neon-high"] = struct{}{}
-		h.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), groups)
-		h.explicitThinkingWebSearch = publication.NormalizeAntigravityThinkingWebSearch(map[string]bool{
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
+		h.explicitThinkingWebSearch = normalizeAntigravityExplicitThinkingWebSearch(map[string]bool{
 			"gemini-4-neon-xhigh": false,
 			"gemini-4-neon-high":  false,
 		})
@@ -1595,7 +1594,7 @@ func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) 
 
 	t.Run("declared_group_negative_result_not_overridden_by_name_fallback_and_longest_group_wins", func(t *testing.T) {
 		hNeg := baseHints()
-		hNeg.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), map[string]map[string]int{
+		hNeg.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(map[string]map[string]int{
 			"gemini-4": {"neon-high": 262144},
 		})
 		modelsNeg, _ := svc.antigravityModelsAndCandidatesForHintsWithConfig(auth, hNeg, &config.Config{})
@@ -1614,7 +1613,7 @@ func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) 
 		}
 
 		hOverlap := baseHints()
-		hOverlap.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), map[string]map[string]int{
+		hOverlap.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(map[string]map[string]int{
 			"gemini-4":      {"neon-high": 262144},
 			"gemini-4-neon": {"high": 262144},
 		})
@@ -1649,7 +1648,7 @@ func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) 
 		h.deprecatedModelEnums = map[string]string{
 			"legacy-neon-custom": "MODEL_PLACEHOLDER_M539",
 		}
-		h.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), groups)
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
 		h.grantFingerprint = coreauth.AntigravityAuthGrantFingerprint(persistAuth)
 		h.routeFingerprint = sdkAuth.AntigravityCapabilityRouteFingerprint("", sdkAuth.AntigravityUserAgent())
 		h.expiresAt = time.Now().Add(time.Hour)
@@ -1690,8 +1689,8 @@ func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) 
 		h.deprecatedModelEnums = map[string]string{
 			"legacy-neon-veto": "MODEL_PLACEHOLDER_M532",
 		}
-		h.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), groups)
-		h.explicitThinkingWebSearch = publication.NormalizeAntigravityThinkingWebSearch(map[string]bool{
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
+		h.explicitThinkingWebSearch = normalizeAntigravityExplicitThinkingWebSearch(map[string]bool{
 			"gemini-4-neon-high": false,
 		})
 		h.grantFingerprint = coreauth.AntigravityAuthGrantFingerprint(vetoAuth)
@@ -1736,7 +1735,7 @@ func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) 
 		h.deprecatedModelEnums = map[string]string{
 			"legacy-neon-neg": "MODEL_PLACEHOLDER_M532",
 		}
-		h.thinkingGroupWebSearch = publication.AntigravityGroupWebSearch(registry.GetAntigravityModels(), map[string]map[string]int{
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(map[string]map[string]int{
 			"gemini-4": {"neon-high": 262144},
 		})
 		h.grantFingerprint = coreauth.AntigravityAuthGrantFingerprint(negAuth)

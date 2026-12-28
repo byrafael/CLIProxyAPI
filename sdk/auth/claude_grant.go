@@ -13,9 +13,9 @@ import (
 
 // RefreshClaude applies the OAuth rotation and optional profile updates together.
 func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, client *http.Client, exchange func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error)) (*cliproxyauth.Auth, error) {
-	refreshToken := strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, "refresh_token"))
+	refreshToken := claudeauth.ReadMetadataString(&auth.Metadata, "refresh_token")
 	if refreshToken == "" {
-		refreshToken = strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken"))
+		refreshToken = claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
 	}
 	if refreshToken == "" {
 		return auth, nil

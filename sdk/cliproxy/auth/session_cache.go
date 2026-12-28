@@ -36,6 +36,10 @@ type sessionEntry struct {
 	crossAccount bool
 }
 
+func (entry sessionEntry) validAt(now time.Time) bool {
+	return entry.expiresAt.IsZero() || now.Before(entry.expiresAt)
+}
+
 // SessionCache provides TTL-based session to auth mapping with automatic cleanup.
 type SessionCache struct {
 	mu                       sync.RWMutex
@@ -536,7 +540,7 @@ func (c *SessionCache) GetWithBinding(sessionID string) (string, []string, strin
 	c.mu.RLock()
 	now := c.now()
 	entry, ok := c.entries[sessionID]
-	if ok && now.Before(entry.expiresAt) {
+	if ok && entry.validAt(now) {
 		canonical := entry.binding.sessionID
 		var aliasIDs []string
 		if len(entry.binding.aliasSessionIDs) > 0 {
@@ -606,7 +610,7 @@ func (c *SessionCache) getWithAffinityOnly(cacheKey, querySessionID string) (str
 	c.mu.RLock()
 	now := c.now()
 	entry, ok := c.entries[cacheKey]
-	if ok && now.Before(entry.expiresAt) {
+	if ok && entry.validAt(now) {
 		authID := entry.authID
 		boundProvider := entry.binding.provider
 		crossAccount := entry.crossAccount
@@ -667,7 +671,7 @@ func (c *SessionCache) getAndRefreshWithBindingProvider(sessionID string) (strin
 		return "", nil, "", "", false, false
 	}
 	now := c.now()
-	if !now.Before(entry.expiresAt) {
+	if !entry.validAt(now) {
 		c.removeAliasGroupLocked(entry)
 		return "", nil, "", "", false, false
 	}
@@ -1010,7 +1014,7 @@ func (c *SessionCache) isForeignOwnedAliasLocked(canonicalSessionID, provider, c
 	}
 	if candidate.cacheKey != "" {
 		if entry, ok := c.entries[candidate.cacheKey]; ok {
-			if !now.Before(entry.expiresAt) {
+			if !entry.validAt(now) {
 				c.removeAliasGroupLocked(entry)
 			} else if !isAllowedOwner(entry.binding.sessionID) {
 				return true
@@ -1046,7 +1050,7 @@ func (c *SessionCache) detachForeignPrimaryKeyLocked(primaryKey, canonicalSessio
 	if !ok {
 		return
 	}
-	if !now.Before(entry.expiresAt) {
+	if !entry.validAt(now) {
 		c.removeAliasGroupLocked(entry)
 		return
 	}
@@ -1113,7 +1117,7 @@ func (c *SessionCache) peekExactBindingLocked(key string, now time.Time) (string
 		return "", nil, "", "", false, false
 	}
 	entry, ok := c.entries[key]
-	if !ok || !now.Before(entry.expiresAt) {
+	if !ok || !entry.validAt(now) {
 		return "", nil, "", "", false, false
 	}
 	var aliasIDs []string
@@ -1539,7 +1543,7 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		if !ok {
 			continue
 		}
-		if !now.Before(entry.expiresAt) {
+		if !entry.validAt(now) {
 			c.removeAliasGroupLocked(entry)
 			continue
 		}
@@ -1825,7 +1829,7 @@ func (c *SessionCache) MarkCrossAccount(keys ...string) {
 			continue
 		}
 		entry, ok := c.entries[key]
-		if !ok || !now.Before(entry.expiresAt) || len(entry.aliases) == 0 {
+		if !ok || !entry.validAt(now) || len(entry.aliases) == 0 {
 			continue
 		}
 		c.markGroupCrossAccountLocked(entry.aliases[0])
@@ -1868,6 +1872,11 @@ func (c *SessionCache) replaceAliasGroupsLocked(authID string, expiresAt time.Ti
 		return
 	}
 	primaryKey := aliases[0]
+	// Codex OAuth retains prompt caches across idle conversations. Keep its
+	// account binding until eviction or failover instead of expiring by time.
+	if strings.HasPrefix(primaryKey, "codex::") {
+		expiresAt = time.Time{}
+	}
 	if existing, ok := c.groups[primaryKey]; ok {
 		c.removeAliasGroupLocked(existing)
 	}
@@ -2125,7 +2134,7 @@ func (c *SessionCache) latestSessionBindingWithProviderLocked(sessionID string, 
 			if !okEntry {
 				continue
 			}
-			if _, ok := providers[entry.binding.provider]; !ok || entry.binding.callerScope != callerScope || !now.Before(entry.expiresAt) || !sessionBindingOwnsIdentity(&entry.binding, sid) {
+			if _, ok := providers[entry.binding.provider]; !ok || entry.binding.callerScope != callerScope || !entry.validAt(now) || !sessionBindingOwnsIdentity(&entry.binding, sid) {
 				continue
 			}
 			visitedKeys[key] = struct{}{}
@@ -2180,7 +2189,7 @@ func (c *SessionCache) latestParentAffinityAuth(parentSessionID string, provider
 		if !okEntry {
 			continue
 		}
-		if _, ok := providers[entry.binding.provider]; !ok || entry.binding.callerScope != sessionBindingCallerScope(callerScopes) || !now.Before(entry.expiresAt) {
+		if _, ok := providers[entry.binding.provider]; !ok || entry.binding.callerScope != sessionBindingCallerScope(callerScopes) || !entry.validAt(now) {
 			continue
 		}
 		if _, okAlias := entry.binding.affinityOnlyAliases[parentSessionID]; !okAlias {
@@ -2208,7 +2217,7 @@ func (c *SessionCache) touchWithDetails(sessionID, expectedAuthID string) (obser
 	c.ensureInitializedLocked()
 	now := c.now()
 	entry, exists := c.entries[sessionID]
-	if !exists || entry.authID != expectedAuthID || !now.Before(entry.expiresAt) {
+	if !exists || entry.authID != expectedAuthID || !entry.validAt(now) {
 		return time.Time{}, time.Time{}, 0, false, nil, false
 	}
 	expires := now.Add(c.ttl)
@@ -2670,7 +2679,7 @@ func (c *SessionCache) cleanup() {
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
 	for _, group := range c.groups {
-		if !now.Before(group.expiresAt) {
+		if !group.validAt(now) {
 			c.removeAliasGroupLocked(group)
 		}
 	}

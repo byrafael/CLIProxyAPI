@@ -11,14 +11,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -129,6 +126,10 @@ type Auth struct {
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`
 
+	// routingPriorityRules is an immutable runtime snapshot copied from the manager
+	// configuration. It is intentionally excluded from credential persistence.
+	routingPriorityRules []internalconfig.RoutingPriorityRule
+
 	// RejectedAccessToken tracks the access token rejected by upstream 401 until a refresh succeeds.
 	RejectedAccessToken string `json:"-"`
 	// RejectedSIWCAccessToken tracks the nested SIWC access token rejected by upstream 401 until replaced.
@@ -205,19 +206,6 @@ type Auth struct {
 	// unversioned file snapshots.
 	fileSnapshotPath   string `json:"-"`
 	fileSnapshotDigest string `json:"-"`
-	// codexOuterBaseline records the outer Codex token identity digest observed
-	// when this Auth was loaded from or persisted to a token store.
-	codexOuterBaseline string `json:"-"`
-}
-
-// RecordCodexOuterBaseline captures the current outer Codex credential version
-// digest so subsequent direct SDK store saves can distinguish metadata-only
-// edits from explicit outer token edits and protect bare access-token rotations.
-func (a *Auth) RecordCodexOuterBaseline() {
-	if a == nil || !IsCodexAuthRecord(a) {
-		return
-	}
-	a.codexOuterBaseline = codex.OuterCredentialVersionDigest(a.Metadata)
 }
 
 var readAuthSnapshotFileFunc = os.ReadFile
@@ -606,6 +594,9 @@ func (a *Auth) Clone() *Auth {
 	if a.Metadata != nil {
 		copyAuth.Metadata = CloneMetadata(a.Metadata)
 	}
+	if a.routingPriorityRules != nil {
+		copyAuth.routingPriorityRules = append([]internalconfig.RoutingPriorityRule(nil), a.routingPriorityRules...)
+	}
 	if a.ModelStates != nil {
 		copyAuth.ModelStates = make(map[string]*ModelState, len(a.ModelStates))
 		for key, state := range a.ModelStates {
@@ -613,84 +604,7 @@ func (a *Auth) Clone() *Auth {
 		}
 	}
 	copyAuth.Runtime = a.Runtime
-	cloned := &copyAuth
-	if a.RegistrationEpoch == 0 {
-		recordUnregisteredAuthClone(a, cloned)
-	}
-	return cloned
-}
-
-type unregisteredCloneNode struct {
-	id        uint64
-	ancestors []uint64
-}
-
-var (
-	unregisteredAuthCloneSeq atomic.Uint64
-	unregisteredAuthClones   sync.Map
-)
-
-func ensureUnregisteredCloneNode(a *Auth) unregisteredCloneNode {
-	key := weak.Make(a)
-	if existing, ok := unregisteredAuthClones.Load(key); ok {
-		if node, okNode := existing.(unregisteredCloneNode); okNode {
-			return node
-		}
-	}
-	candidate := unregisteredCloneNode{id: unregisteredAuthCloneSeq.Add(1)}
-	actual, loaded := unregisteredAuthClones.LoadOrStore(key, candidate)
-	if !loaded {
-		runtime.AddCleanup(a, func(k weak.Pointer[Auth]) {
-			unregisteredAuthClones.Delete(k)
-		}, key)
-	}
-	node, _ := actual.(unregisteredCloneNode)
-	return node
-}
-
-func recordUnregisteredAuthClone(src, dst *Auth) {
-	if src == nil || dst == nil {
-		return
-	}
-	parentNode := ensureUnregisteredCloneNode(src)
-	ancestors := make([]uint64, len(parentNode.ancestors)+1)
-	copy(ancestors, parentNode.ancestors)
-	ancestors[len(parentNode.ancestors)] = parentNode.id
-
-	dstKey := weak.Make(dst)
-	unregisteredAuthClones.Store(dstKey, unregisteredCloneNode{
-		id:        unregisteredAuthCloneSeq.Add(1),
-		ancestors: ancestors,
-	})
-	runtime.AddCleanup(dst, func(k weak.Pointer[Auth]) {
-		unregisteredAuthClones.Delete(k)
-	}, dstKey)
-}
-
-func isUnregisteredCloneOf(candidate, ancestor *Auth) bool {
-	if candidate == nil || ancestor == nil {
-		return false
-	}
-	if candidate == ancestor {
-		return true
-	}
-	ancVal, okAnc := unregisteredAuthClones.Load(weak.Make(ancestor))
-	if !okAnc {
-		return false
-	}
-	ancNode, okAncNode := ancVal.(unregisteredCloneNode)
-	if !okAncNode || ancNode.id == 0 {
-		return false
-	}
-	candVal, okCand := unregisteredAuthClones.Load(weak.Make(candidate))
-	if !okCand {
-		return false
-	}
-	candNode, okCandNode := candVal.(unregisteredCloneNode)
-	if !okCandNode {
-		return false
-	}
-	return slices.Contains(candNode.ancestors, ancNode.id)
+	return &copyAuth
 }
 
 // ProxyConnectionPoolOverride holds the per-api-key connection-pool settings.
@@ -1479,22 +1393,6 @@ func (a *Auth) SIWCExpirationTime() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func codexOuterLastRefresh(a *Auth) time.Time {
-	if a == nil {
-		return time.Time{}
-	}
-	metaLast, hasMetaLast := authLastRefreshTimestamp(a)
-	if a.Metadata != nil {
-		if siwcMap, ok := a.Metadata["siwc"].(map[string]any); ok && len(siwcMap) > 0 {
-			if hasMetaLast {
-				return metaLast
-			}
-			return time.Time{}
-		}
-	}
-	return a.EffectiveLastRefreshedAt()
-}
-
 // CodexOuterNeedsRefresh evaluates the outer credential refresh due time and whether it needs refresh at now.
 func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
 	if a == nil {
@@ -1523,13 +1421,18 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 		return now, true, true
 	}
 
-	lastRefresh := codexOuterLastRefresh(a)
+	var lastRefresh time.Time
+	if ts, ok := authLastRefreshTimestamp(a); ok && !ts.IsZero() {
+		lastRefresh = ts
+	} else {
+		lastRefresh = a.LastRefreshedAt
+	}
 	expiry, hasExpiry := a.OuterExpirationTime()
 
 	if pref := authPreferredInterval(a); pref > 0 {
 		candidates := make([]time.Time, 0, 2)
 		if hasExpiry && !expiry.IsZero() {
-			candidates = append(candidates, expiryRefreshDue(lastRefresh, expiry, pref))
+			candidates = append(candidates, expiry.Add(-pref))
 		}
 		if lastRefresh.IsZero() {
 			return now, true, true
@@ -1569,7 +1472,7 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 		return time.Time{}, false, false
 	}
 	if hasExpiry && !expiry.IsZero() {
-		due := expiryRefreshDue(lastRefresh, expiry, *lead)
+		due := expiry.Add(-*lead)
 		if !due.After(now) {
 			return now, true, true
 		}
@@ -1627,10 +1530,9 @@ func codexSIWCNeedsRefresh(a *Auth, now time.Time, managedByHome bool) (dueAt ti
 		if !hasExpiry {
 			expiry, hasExpiry = a.SIWCExpirationTime()
 		}
-		lastRefresh, okLast := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh")
 		if hasExpiry && !expiry.IsZero() {
-			due = expiryRefreshDue(lastRefresh, expiry, CodexSIWCRefreshLead)
-		} else if okLast && !lastRefresh.IsZero() {
+			due = expiry.Add(-CodexSIWCRefreshLead)
+		} else if lastRefresh, okLast := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh"); okLast && !lastRefresh.IsZero() {
 			due = lastRefresh.Add(CodexSIWCRefreshLead)
 		}
 	}
@@ -1967,77 +1869,54 @@ func ProviderRefreshLead(provider string, runtime any) *time.Duration {
 	return nil
 }
 
-var lastRefreshMetadataKeys = baseauth.LastRefreshMetadataKeys
-
-func isValidRefreshTimestamp(ts time.Time) bool {
-	return baseauth.IsValidRefreshTimestamp(ts)
-}
-
-func normalizeValidRefreshTimestamp(ts time.Time) (time.Time, bool) {
-	if !isValidRefreshTimestamp(ts) {
-		return time.Time{}, false
-	}
-	return ts.UTC(), true
-}
-
-// LastRefreshTimestampFromMetadata extracts a valid, JSON-serializable, non-zero
-// last-refresh timestamp in UTC from credential metadata using the canonical
-// refresh timestamp keys, skipping invalid or out-of-range values before trying
-// fallback aliases.
-func LastRefreshTimestampFromMetadata(meta map[string]any) (time.Time, bool) {
-	return baseauth.LastRefreshTimestampFromMetadata(meta)
-}
-
-// EffectiveLastRefreshedAt returns the latest valid non-zero refresh timestamp
-// known for this credential across its runtime LastRefreshedAt field and
-// persisted metadata/attributes.
-func (a *Auth) EffectiveLastRefreshedAt() time.Time {
-	if a == nil {
-		return time.Time{}
-	}
-	var last time.Time
-	if isValidRefreshTimestamp(a.LastRefreshedAt) {
-		last = a.LastRefreshedAt.UTC()
-	}
-	if metaLast, ok := authLastRefreshTimestamp(a); ok && (last.IsZero() || metaLast.After(last)) {
-		last = metaLast
-	}
-	return last
-}
-
-// ReconcileLastRefreshedAt computes the resulting LastRefreshedAt when updating
-// an existing credential with a replacement snapshot or mutation. When
-// credentials did not change, the latest valid refresh timestamp across both
-// existing and incoming credentials is preserved. When credentials changed,
-// the prior grant's runtime LastRefreshedAt is never inherited.
-func ReconcileLastRefreshedAt(existing, incoming *Auth, credChanged bool) time.Time {
-	if incoming == nil {
-		return time.Time{}
-	}
-	if existing == nil || !credChanged {
-		effectiveIncoming := incoming.EffectiveLastRefreshedAt()
-		if existing != nil {
-			if effectiveExisting := existing.EffectiveLastRefreshedAt(); effectiveExisting.After(effectiveIncoming) {
-				return effectiveExisting
+func parseTimeValue(v any) (time.Time, bool) {
+	switch value := v.(type) {
+	case string:
+		s := strings.TrimSpace(value)
+		if s == "" {
+			return time.Time{}, false
+		}
+		layouts := []string{
+			time.RFC3339,
+			time.RFC3339Nano,
+			"2006-01-02 15:04:05",
+			"2006-01-02 15:04",
+			"2006-01-02T15:04:05Z07:00",
+		}
+		for _, layout := range layouts {
+			if ts, err := time.Parse(layout, s); err == nil {
+				return ts, true
 			}
 		}
-		return effectiveIncoming
-	}
-	// Credentials changed: do not inherit the prior grant's runtime LastRefreshedAt
-	// (including when Manager.Modify cloned existing before mutating fields).
-	if !incoming.LastRefreshedAt.IsZero() && incoming.LastRefreshedAt.Equal(existing.LastRefreshedAt) {
-		if metaLast, ok := authLastRefreshTimestamp(incoming); ok {
-			return metaLast
+		if unix, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return normaliseUnix(unix), true
 		}
-		return time.Time{}
+	case float64:
+		return normaliseUnix(int64(value)), true
+	case int:
+		return normaliseUnix(int64(value)), true
+	case int32:
+		return normaliseUnix(int64(value)), true
+	case int64:
+		return normaliseUnix(value), true
+	case json.Number:
+		if i, err := value.Int64(); err == nil {
+			return normaliseUnix(i), true
+		}
+		if f, err := value.Float64(); err == nil {
+			return normaliseUnix(int64(f)), true
+		}
 	}
-	return incoming.EffectiveLastRefreshedAt()
-}
-
-func parseTimeValue(v any) (time.Time, bool) {
-	return baseauth.ParseTimeValue(v)
+	return time.Time{}, false
 }
 
 func normaliseUnix(raw int64) time.Time {
-	return baseauth.NormaliseUnixTimestamp(raw)
+	if raw <= 0 {
+		return time.Time{}
+	}
+	// Heuristic: treat values with millisecond precision (>1e12) accordingly.
+	if raw > 1_000_000_000_000 {
+		return time.UnixMilli(raw)
+	}
+	return time.Unix(raw, 0)
 }

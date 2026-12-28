@@ -106,6 +106,8 @@ func (s *Service) Run(ctx context.Context) error {
 		interval := 15 * time.Minute
 		s.coreManager.StartAutoRefresh(ctx, interval)
 		log.Infof("core auth auto-refresh started (interval=%s)", interval)
+		s.startCodexQuotaRecheck(ctx)
+		s.startCodexResetCreditRedeemer(ctx)
 	}
 
 	if !homeEnabled {
@@ -173,6 +175,12 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 			log.Debugf("ws-auth disabled; existing websocket sessions remain connected")
 		})
+	}
+
+	// Publish loaded accounts before opening the listener. A request arriving
+	// between HTTP startup and the initial watcher scan must not see an empty registry.
+	if !homeEnabled && s.coreManager != nil {
+		s.registerModelsForAuthBatch(ctx, s.coreManager.List())
 	}
 
 	if s.hooks.OnBeforeStart != nil {

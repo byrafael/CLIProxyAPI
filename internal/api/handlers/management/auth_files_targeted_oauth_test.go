@@ -189,6 +189,11 @@ func (s *targetedTestXAIOAuthService) WaitForAuthorization(_ context.Context, _ 
 	}, nil
 }
 
+func (s *targetedTestXAIOAuthService) ResolveAccountContext(_ context.Context, storage *xaiauth.TokenStorage) error {
+	storage.AccountContext = xaiauth.AccountContext{UserID: s.subject, SubscriptionTier: "XPremiumPlus"}
+	return nil
+}
+
 func (s *targetedTestXAIOAuthService) CreateTokenStorage(bundle *xaiauth.AuthBundle) *xaiauth.TokenStorage {
 	return &xaiauth.TokenStorage{
 		Type:         "xai",

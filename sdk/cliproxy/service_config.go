@@ -125,9 +125,19 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 	switch state.strategy {
 	case "weighted-round-robin":
 		if existingWeighted := coreauth.UnwrapWeightedRoundRobinSelector(existing); existingWeighted != nil {
+			existingWeighted.ResetWeighted = false
 			selector = existingWeighted
 		} else {
 			selector = &coreauth.WeightedRoundRobinSelector{}
+		}
+	case "earliest-reset-first":
+		selector = &coreauth.EarliestResetFirstSelector{}
+	case "reset-weighted-round-robin":
+		if existingWeighted := coreauth.UnwrapWeightedRoundRobinSelector(existing); existingWeighted != nil {
+			existingWeighted.ResetWeighted = true
+			selector = existingWeighted
+		} else {
+			selector = &coreauth.WeightedRoundRobinSelector{ResetWeighted: true}
 		}
 	case "fill-first":
 		selector = &coreauth.FillFirstSelector{}
