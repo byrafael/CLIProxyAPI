@@ -5,38 +5,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 // AttributeFilePriority marks priority values inherited from a physical auth file.
 const AttributeFilePriority = "file_priority"
-
-const (
-	codexPriorityBoost       = 1000
-	codexPriorityBoostUntil  = "2027-01-07T00:00:00Z"
-	codexPriorityBoostEmails = "REDACTED_EMAIL,REDACTED_EMAIL"
-)
-
-var codexPriorityBoostExpiry = mustParsePriorityBoostExpiry(codexPriorityBoostUntil)
-
-func mustParsePriorityBoostExpiry(raw string) time.Time {
-	expiry, errParse := time.Parse(time.RFC3339, raw)
-	if errParse != nil {
-		panic("invalid Codex priority boost expiry: " + errParse.Error())
-	}
-	return expiry
-}
-
-func isTemporaryCodexPriorityAccount(auth *Auth) bool {
-	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-		return false
-	}
-	for _, email := range strings.Split(codexPriorityBoostEmails, ",") {
-		if strings.EqualFold(strings.TrimSpace(authEmail(auth)), strings.TrimSpace(email)) {
-			return true
-		}
-	}
-	return false
-}
 
 func authEmail(auth *Auth) string {
 	if auth == nil {
@@ -49,19 +23,49 @@ func authEmail(auth *Auth) string {
 }
 
 func effectiveAuthPriority(auth *Auth, now time.Time) int {
+	return effectiveAuthPriorityWithRules(auth, now, nil)
+}
+
+func effectiveAuthPriorityWithRules(auth *Auth, now time.Time, rules []internalconfig.RoutingPriorityRule) int {
 	base := CandidatePriority(func() map[string]string {
 		if auth == nil {
 			return nil
 		}
 		return auth.Attributes
 	}())
-	if !now.Before(codexPriorityBoostExpiry) || !isTemporaryCodexPriorityAccount(auth) {
+	boost := 0
+	for _, rule := range rules {
+		if rule.PriorityBoost <= boost || !priorityRuleMatches(auth, rule) {
+			continue
+		}
+		if rawExpiry := strings.TrimSpace(rule.ExpiresAt); rawExpiry != "" {
+			expiresAt, errParse := time.Parse(time.RFC3339, rawExpiry)
+			if errParse != nil || !now.Before(expiresAt) {
+				continue
+			}
+		}
+		boost = rule.PriorityBoost
+	}
+	if boost <= 0 {
 		return base
 	}
-	if base > math.MaxInt-codexPriorityBoost {
+	if base > math.MaxInt-boost {
 		return math.MaxInt
 	}
-	return base + codexPriorityBoost
+	return base + boost
+}
+
+func priorityRuleMatches(auth *Auth, rule internalconfig.RoutingPriorityRule) bool {
+	if auth == nil {
+		return false
+	}
+	if provider := strings.TrimSpace(rule.Provider); provider != "" && !strings.EqualFold(provider, strings.TrimSpace(auth.Provider)) {
+		return false
+	}
+	if email := strings.TrimSpace(rule.Email); email != "" && !strings.EqualFold(email, strings.TrimSpace(authEmail(auth))) {
+		return false
+	}
+	return strings.TrimSpace(rule.Provider) != "" || strings.TrimSpace(rule.Email) != ""
 }
 
 // ApplyAuthPriorityMetadata copies a valid file priority into an auth's metadata and routing attributes.

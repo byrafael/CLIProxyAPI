@@ -3,6 +3,8 @@ package auth
 import (
 	"testing"
 	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 func TestApplyAuthPriorityMetadataClearsUntrustedFileMarker(t *testing.T) {
@@ -49,34 +51,61 @@ func TestApplyAuthPriorityMetadataPreservesBuiltinNumericConversion(t *testing.T
 	}
 }
 
-func TestEffectiveAuthPriorityTemporarilyBoostsCodexEmails(t *testing.T) {
-	beforeExpiry := codexPriorityBoostExpiry.Add(-time.Minute)
-	for _, email := range []string{"REDACTED_EMAIL", "REDACTED_EMAIL"} {
+func TestEffectiveAuthPriorityAppliesConfiguredTemporaryRule(t *testing.T) {
+	expiresAt := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	for _, email := range []string{"alice@example.com", "bob@example.com"} {
 		auth := &Auth{
 			Provider:   "codex",
 			Attributes: map[string]string{"priority": "7"},
 			Metadata:   map[string]any{"email": email},
 		}
-		if got, want := effectiveAuthPriority(auth, beforeExpiry), 7+codexPriorityBoost; got != want {
+		rules := []internalconfig.RoutingPriorityRule{{Provider: "codex", Email: email, PriorityBoost: 1000, ExpiresAt: expiresAt}}
+		if got, want := effectiveAuthPriorityWithRules(auth, time.Now(), rules), 1007; got != want {
 			t.Fatalf("effective priority for %s = %d, want %d", email, got, want)
 		}
 	}
 }
 
-func TestEffectiveAuthPriorityStopsAfterExpiryAndForOtherAccounts(t *testing.T) {
+func TestEffectiveAuthPriorityIgnoresExpiredAndNonMatchingRules(t *testing.T) {
 	auth := &Auth{
 		Provider:   "codex",
-		Attributes: map[string]string{"priority": "7", "email": "REDACTED_EMAIL"},
+		Attributes: map[string]string{"priority": "7"},
+		Metadata:   map[string]any{"email": "alice@example.com"},
 	}
-	if got, want := effectiveAuthPriority(auth, codexPriorityBoostExpiry), 7; got != want {
+	rules := []internalconfig.RoutingPriorityRule{{Provider: "codex", Email: "alice@example.com", PriorityBoost: 1000, ExpiresAt: "2020-01-01T00:00:00Z"}}
+	if got, want := effectiveAuthPriorityWithRules(auth, time.Now(), rules), 7; got != want {
 		t.Fatalf("expired effective priority = %d, want %d", got, want)
 	}
-	auth.Metadata = map[string]any{"email": "other@musclepoints.com"}
-	if got, want := effectiveAuthPriority(auth, codexPriorityBoostExpiry.Add(-time.Minute)), 7; got != want {
+	rules[0].Email = "other@example.com"
+	if got, want := effectiveAuthPriorityWithRules(auth, time.Now(), rules), 7; got != want {
 		t.Fatalf("non-target effective priority = %d, want %d", got, want)
 	}
 	auth.Provider = "claude"
-	if got, want := effectiveAuthPriority(auth, codexPriorityBoostExpiry.Add(-time.Minute)), 7; got != want {
+	rules[0].Email = "alice@example.com"
+	if got, want := effectiveAuthPriorityWithRules(auth, time.Now(), rules), 7; got != want {
 		t.Fatalf("non-Codex effective priority = %d, want %d", got, want)
+	}
+}
+
+func TestSchedulerRefreshesConfiguredPriorityRules(t *testing.T) {
+	scheduler := newAuthScheduler(&WeightedRoundRobinSelector{})
+	auth := &Auth{
+		ID:       "codex-account",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"priority": "7",
+		},
+		Metadata: map[string]any{"email": "alice@example.com"},
+	}
+	scheduler.upsertAuth(auth)
+	scheduler.setPriorityRules([]internalconfig.RoutingPriorityRule{{
+		Provider:      "codex",
+		Email:         "alice@example.com",
+		PriorityBoost: 1000,
+		ExpiresAt:     time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}})
+	meta := scheduler.providers["codex"].auths[auth.ID]
+	if meta == nil || meta.priority != 1007 {
+		t.Fatalf("scheduled priority = %#v, want 1007", meta)
 	}
 }

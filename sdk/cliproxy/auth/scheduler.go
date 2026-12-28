@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -53,6 +54,7 @@ type authScheduler struct {
 	authGenerations     map[string]scheduledGenerationMeta
 	mixedCursors        map[string]int
 	mixedWeightedStates map[string]*smoothWeightedState
+	priorityRules       []internalconfig.RoutingPriorityRule
 }
 
 // providerScheduler stores auth metadata and model shards for a single provider.
@@ -168,6 +170,42 @@ func newAuthScheduler(selector Selector) *authScheduler {
 		authGenerations:     make(map[string]scheduledGenerationMeta),
 		mixedCursors:        make(map[string]int),
 		mixedWeightedStates: make(map[string]*smoothWeightedState),
+	}
+}
+
+// setPriorityRules updates configuration-owned priority adjustments without changing
+// credential files or persisting the temporary values as auth metadata.
+func (s *authScheduler) setPriorityRules(rules []internalconfig.RoutingPriorityRule) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.priorityRules = append([]internalconfig.RoutingPriorityRule(nil), rules...)
+	now := time.Now()
+	for _, providerState := range s.providers {
+		if providerState == nil {
+			continue
+		}
+		for authID, meta := range providerState.auths {
+			if meta == nil || meta.auth == nil {
+				continue
+			}
+			priority := effectiveAuthPriorityWithRules(meta.auth, now, s.priorityRules)
+			if meta.priority == priority {
+				continue
+			}
+			meta.priority = priority
+			for _, shard := range providerState.modelShards {
+				if shard == nil {
+					continue
+				}
+				if entry := shard.entries[authID]; entry != nil {
+					entry.meta = meta
+					shard.rebuildIndexesLocked()
+				}
+			}
+		}
 	}
 }
 
@@ -484,7 +522,7 @@ func (s *authScheduler) refreshDynamicPrioritiesLocked(now time.Time) {
 			if meta == nil || meta.auth == nil {
 				continue
 			}
-			priority := effectiveAuthPriority(meta.auth, now)
+			priority := effectiveAuthPriorityWithRules(meta.auth, now, s.priorityRules)
 			if meta.priority == priority {
 				continue
 			}
@@ -1071,7 +1109,7 @@ func (s *authScheduler) upsertAuthRebuildLocked(auth *Auth, existingMetas map[st
 
 	providerState := s.ensureProviderLocked(providerKey)
 	regEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(authID)
-	meta := buildScheduledAuthMetaWithModelSet(authToSchedule, supportedModelSetForAuth(authToSchedule.ID), regEpoch)
+	meta := s.buildScheduledAuthMetaWithModelSet(authToSchedule, supportedModelSetForAuth(authToSchedule.ID), regEpoch)
 	s.authProviders[authID] = providerKey
 	providerState.upsertAuthForModelsLocked(meta, nil, true, now)
 }
@@ -1110,7 +1148,7 @@ func (s *authScheduler) upsertAuthLifecycleLocked(auth *Auth, now time.Time) {
 
 	providerState := s.ensureProviderLocked(providerKey)
 	regEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(authID)
-	meta := buildScheduledAuthMetaWithModelSet(auth, supportedModelSetForAuth(auth.ID), regEpoch)
+	meta := s.buildScheduledAuthMetaWithModelSet(auth, supportedModelSetForAuth(auth.ID), regEpoch)
 	s.authProviders[authID] = providerKey
 	providerState.upsertAuthForModelsLocked(meta, nil, true, now)
 }
@@ -1205,7 +1243,7 @@ func (s *authScheduler) upsertAuthResultLocked(auth *Auth, targetModels []string
 		modelSet = supportedModelSetForAuth(auth.ID)
 	}
 
-	meta := buildScheduledAuthMetaWithModelSet(auth, modelSet, currentRegEpoch)
+	meta := s.buildScheduledAuthMetaWithModelSet(auth, modelSet, currentRegEpoch)
 	s.authProviders[authID] = providerKey
 
 	// Check whether credential-level availability transitioned between blocked and unblocked.
@@ -1275,16 +1313,16 @@ func (s *authScheduler) ensureProviderLocked(providerKey string) *providerSchedu
 }
 
 // buildScheduledAuthMeta extracts the scheduling metadata needed for shard bookkeeping.
-func buildScheduledAuthMeta(auth *Auth) *scheduledAuthMeta {
+func (s *authScheduler) buildScheduledAuthMeta(auth *Auth) *scheduledAuthMeta {
 	var authID string
 	if auth != nil {
 		authID = auth.ID
 	}
 	regEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(authID)
-	return buildScheduledAuthMetaWithModelSet(auth, supportedModelSetForAuth(authID), regEpoch)
+	return s.buildScheduledAuthMetaWithModelSet(auth, supportedModelSetForAuth(authID), regEpoch)
 }
 
-func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}, regEpoch uint64) *scheduledAuthMeta {
+func (s *authScheduler) buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}, regEpoch uint64) *scheduledAuthMeta {
 	providerKey := executorKeyFromAuth(auth)
 	var clonedAuth *Auth
 	if auth != nil {
@@ -1293,12 +1331,18 @@ func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}
 	return &scheduledAuthMeta{
 		auth:              clonedAuth,
 		providerKey:       providerKey,
-		priority:          authPriority(auth),
+		priority:          effectiveAuthPriorityWithRules(auth, time.Now(), s.priorityRules),
 		weight:            authWeight(auth),
 		websocketEnabled:  AuthWebsocketsEnabled(auth),
 		supportedModelSet: modelSet,
 		registryEpoch:     regEpoch,
 	}
+}
+
+// buildScheduledAuthMetaWithModelSet preserves the test and package helper for
+// callers that do not have configuration-owned priority rules.
+func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}, regEpoch uint64) *scheduledAuthMeta {
+	return (&authScheduler{}).buildScheduledAuthMetaWithModelSet(auth, modelSet, regEpoch)
 }
 
 // supportedModelSetForAuth snapshots the registry models currently registered for an auth.

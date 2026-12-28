@@ -925,11 +925,23 @@ type RoutingConfig struct {
 	// Accepts duration strings like "10m". Empty or non-positive disables the recheck.
 	QuotaRecheckInterval string `yaml:"quota-recheck-interval,omitempty" json:"quota-recheck-interval,omitempty"`
 
+	// PriorityRules temporarily adjusts credential priority when a credential matches
+	// the configured provider and email. Rules stop applying at expires-at.
+	PriorityRules []RoutingPriorityRule `yaml:"priority-rules,omitempty" json:"priority-rules,omitempty"`
+
 	// ResetCreditAutoRedeemLead sets how long before a Codex rate-limit reset credit
 	// expires the proxy redeems it, so an expiring credit is never lost. Only the
 	// credit inside its own lead window is redeemed; later credits are left alone.
 	// Accepts duration strings like "30s". Empty uses 30s; zero or negative disables.
 	ResetCreditAutoRedeemLead string `yaml:"reset-credit-auto-redeem-lead,omitempty" json:"reset-credit-auto-redeem-lead,omitempty"`
+}
+
+// RoutingPriorityRule describes a configuration-owned temporary credential priority adjustment.
+type RoutingPriorityRule struct {
+	Provider      string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Email         string `yaml:"email,omitempty" json:"email,omitempty"`
+	PriorityBoost int    `yaml:"priority-boost,omitempty" json:"priority-boost,omitempty"`
+	ExpiresAt     string `yaml:"expires-at,omitempty" json:"expires-at,omitempty"`
 }
 
 // DefaultResetCreditAutoRedeemLead is the auto-redeem lead when none is configured.
